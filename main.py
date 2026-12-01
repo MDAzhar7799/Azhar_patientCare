@@ -1,0 +1,495 @@
+import asyncio
+import base64
+import binascii
+import io
+import json
+import logging
+import os
+import re
+import uuid
+from datetime import datetime
+from typing import Any
+from xml.sax.saxutils import escape
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+load_dotenv()
+logger = logging.getLogger("patient-care")
+app = FastAPI(title="Patient Care Symptom Assistant")
+app.mount("/static", StaticFiles(directory="static"), name="static")
+SESSIONS: dict[str, dict[str, Any]] = {}
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+PROFILE_FIELDS = ("age", "symptoms", "duration", "severity", "history", "medications", "allergies")
+LANGUAGE_NAMES = {
+    "en-IN": "English", "hi-IN": "Hindi (Devanagari script)", "ta-IN": "Tamil (Tamil script)",
+    "te-IN": "Telugu (Telugu script)", "bn-IN": "Bengali (Bengali script)",
+    "mr-IN": "Marathi (Devanagari script)", "kn-IN": "Kannada (Kannada script)",
+    "ml-IN": "Malayalam (Malayalam script)", "gu-IN": "Gujarati (Gujarati script)",
+    "pa-IN": "Punjabi (Gurmukhi script)", "ur-IN": "Urdu (Perso-Arabic script)",
+}
+FIELD_LABELS = {
+    "age": "Age", "symptoms": "Reported symptoms", "duration": "Duration / onset",
+    "severity": "Severity", "history": "Medical history", "medications": "Medications / supplements",
+    "allergies": "Allergies",
+}
+
+
+def gemini_configured() -> bool:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    return bool(key and key.lower() not in {
+        "your_gemini_api_key",
+        "your_real_api_key_here",
+        "replace_me",
+        "changeme",
+    })
+
+# These signals are intentionally conservative. They are a backstop, not a diagnostic system.
+EMERGENCY_PATTERNS = [
+    r"chest pain", r"can't breathe", r"cannot breathe", r"difficulty breathing", r"shortness of breath",
+    r"face droop", r"one side.{0,20}weak", r"sudden weakness", r"unconscious", r"not waking",
+    r"severe bleeding", r"heavy bleeding", r"seizure", r"suicid", r"poison", r"overdose",
+    r"blue lips", r"severe allergic", r"anaphyl",
+]
+NEGATION = re.compile(r"\b(?:no|not|never|without|denies|don't have|do not have|isn't experiencing|aren't experiencing)\b[^.!?]{0,35}$")
+STOP_REQUEST = re.compile(r"\b(stop|that's all|that is all|no more questions|i want a summary|please summarize|give me an assessment)\b|यहीं रोकें|बंद करें|बस इतना ही|थांबूया|पुरे|इतकेच|நிறுத்துங்கள்|போதும்|ఆపండి|ఇంతే|থামুন|এটুকুই|ನಿಲ್ಲಿಸಿ|ಇಷ್ಟೇ|നിർത്തൂ|മതി|રોકો|બસ|ਰੋਕੋ|بس کریں|یہیں روکیں", re.I)
+
+
+def emergency(text: str) -> bool:
+    lowered = text.lower()
+    for pattern in EMERGENCY_PATTERNS:
+        for match in re.finditer(pattern, lowered):
+            if not NEGATION.search(lowered[max(0, match.start() - 45):match.start()]):
+                return True
+    return False
+
+
+class StartBody(BaseModel):
+    language: str = Field(default="en-IN", pattern=r"^(en-IN|hi-IN|ta-IN|te-IN|bn-IN|mr-IN|kn-IN|ml-IN|gu-IN|pa-IN|ur-IN)$")
+    face_observation: str = Field(default="", max_length=2000)
+
+
+class FaceCheckBody(BaseModel):
+    image_data: str = Field(min_length=40, max_length=1_500_000)
+    language: str = Field(default="en-IN", pattern=r"^(en-IN|hi-IN|ta-IN|te-IN|bn-IN|mr-IN|kn-IN|ml-IN|gu-IN|pa-IN|ur-IN)$")
+    consent: bool = False
+
+
+class TurnBody(BaseModel):
+    session_id: str = Field(min_length=1)
+    message: str = Field(min_length=1, max_length=4000)
+    language: str = Field(default="en-IN", pattern=r"^(en-IN|hi-IN|ta-IN|te-IN|bn-IN|mr-IN|kn-IN|ml-IN|gu-IN|pa-IN|ur-IN)$")
+
+
+class ReportBody(BaseModel):
+    session_id: str = Field(min_length=1)
+
+
+class StopBody(BaseModel):
+    session_id: str = Field(min_length=1)
+
+
+@app.get("/")
+def home():
+    return FileResponse("static/index.html")
+
+
+GREETINGS = {
+    "en-IN": "Hi, I’m Patient Care. What’s bothering you today?",
+    "hi-IN": "नमस्ते, मैं Patient Care हूँ। आज आपको क्या परेशानी हो रही है?",
+    "ta-IN": "வணக்கம், நான் Patient Care. இன்று உங்களுக்கு என்ன தொந்தரவு?",
+    "te-IN": "నమస్కారం, నేను కేర్‌వాయిస్. ఈ రోజు మీకు ఏమి ఇబ్బందిగా ఉంది?",
+    "bn-IN": "নমস্কার, আমি কেয়ারভয়েস। আজ আপনার কী সমস্যা হচ্ছে?",
+    "mr-IN": "नमस्कार, मी केअरव्हॉइस आहे. आज तुम्हाला काय त्रास होत आहे?",
+    "kn-IN": "ನಮಸ್ಕಾರ, ನಾನು ಕೇರ್‌ವಾಯ್ಸ್. ಇಂದು ನಿಮಗೆ ಏನು ತೊಂದರೆ?",
+    "ml-IN": "നമസ്കാരം, ഞാൻ കെയർവോയ്സ്. ഇന്ന് നിങ്ങൾക്ക് എന്താണ് ബുദ്ധിമുട്ട്?",
+    "gu-IN": "નમસ્તે, હું કેરવૉઇસ છું. આજે તમને શું તકલીફ છે?",
+    "pa-IN": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਮੈਂ ਕੇਅਰਵੌਇਸ ਹਾਂ। ਅੱਜ ਤੁਹਾਨੂੰ ਕੀ ਤਕਲੀਫ਼ ਹੈ?",
+    "ur-IN": "السلام علیکم، میں کیئر وائس ہوں۔ آج آپ کو کیا پریشانی ہے؟",
+}
+
+
+@app.post("/api/start")
+def start(body: StartBody):
+    sid = str(uuid.uuid4())
+    greeting = GREETINGS[body.language]
+    SESSIONS[sid] = {
+        "history": [{"role": "assistant", "text": greeting}],
+        "profile": {}, "pending": None, "assessment": "", "management": "", "recommendation": "", "done": False,
+        "language": body.language, "face_observation": body.face_observation.strip(),
+    }
+    return {"session_id": sid, "reply": greeting, "language": body.language}
+
+
+FACE_CHECK_PROMPT = """You are a cautious visual information assistant, not a doctor. Inspect this single face photo only for a clearly visible difference in facial appearance. You cannot measure muscle strength, diagnose stroke, or determine whether a person is weak from a photo. Image angle, lighting, expression, and longstanding facial differences can mislead. Do not give a weakness score and do not say a normal-looking photo rules out stroke. In a few short sentences, say either that the photo is unclear / no reliable observation can be made, or neutrally describe only an obvious visible asymmetry. If obvious one-sided drooping is visible, say a photo cannot show when it began; if it is new or sudden, the person should call 112 in India or the local emergency number now. Also state that sudden face/arm weakness or speech trouble requires emergency care even if the photo looks normal. Reply naturally in {language}, using its native script. Do not replace the language with question marks or romanized text. Do not ask for another photo."""
+
+
+@app.post("/api/face-check")
+async def face_check(body: FaceCheckBody):
+    if not body.consent:
+        raise HTTPException(400, "Consent is required before sending a face photo for analysis.")
+    if not gemini_configured():
+        raise HTTPException(503, "The visual check needs a configured Gemini API key.")
+    match = re.fullmatch(r"data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)", body.image_data)
+    if not match:
+        raise HTTPException(400, "Use a JPEG, PNG, or WebP camera image.")
+    mime_type = f"image/{match.group(1)}"
+    try:
+        image_bytes = base64.b64decode(match.group(2), validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "The camera image could not be read. Please take it again.")
+    if not image_bytes or len(image_bytes) > 1_000_000:
+        raise HTTPException(413, "The camera image is too large. Please take it again.")
+
+    from google import genai
+    from google.genai import types
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY"),
+        http_options=types.HttpOptions(timeout=12000, retry_options=types.HttpRetryOptions(attempts=1)),
+    ).aio
+    prompt = FACE_CHECK_PROMPT.format(language=LANGUAGE_NAMES.get(body.language, "English"))
+    try:
+        response = await asyncio.wait_for(
+            client.models.generate_content(
+                model=MODEL,
+                contents=[types.Part.from_bytes(data=image_bytes, mime_type=mime_type), prompt],
+                config={"thinking_config": {"thinking_budget": 512}} if MODEL.startswith("gemini-2.5") else None,
+            ),
+            timeout=15,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "The visual check timed out. You can skip it and continue to symptom questions.")
+    except Exception as exc:
+        logger.warning("Face check failed (%s; code=%s)", type(exc).__name__, getattr(exc, "code", None))
+        raise HTTPException(503, "The visual check is unavailable. You can skip it and continue to symptom questions.")
+    finally:
+        await client.aclose()
+    # The image is used for this request only; it is never added to session state or the PDF.
+    return {"observation": (response.text or "I could not make a reliable visual observation from this image.").strip(), "language": body.language}
+
+
+SYSTEM = '''You are Patient Care, a friendly and careful health-information assistant, not a clinician. Talk like a calm, thoughtful person: acknowledge what the patient said briefly, use everyday language, and ask only ONE useful follow-up question at a time. Avoid sounding like a form, repeating questions, or giving a long disclaimer in every turn. Let people share in their own order. When one answer contains several facts, capture all of them and do not ask again for information already shared. If they do not know or prefer not to answer, accept that and continue. Be warm without claiming to feel emotions. Treat any optional face-photo observation as uncertain, never as a measurement of strength or a diagnosis; ask the patient to confirm symptoms, and never use a normal-looking photo to rule out an emergency. Reply in the same language as the patient's latest message. Use the selected conversation language if the patient's words are ambiguous, and switch naturally when the patient switches language. Keep spoken replies concise.
+
+Learn what is relevant about age, symptoms and location, onset/duration, severity/impact, medical history, medications, and allergies. Focus first on clarifying the main concern and any safety signals. Answer simple questions briefly when asked, then gently return to the interview if appropriate. If the patient asks to stop or wants an assessment, do not force missing details; clearly mention what is unknown.
+
+When enough context is available or the patient asks for an assessment, provide at most three POSSIBLE, UNCONFIRMED explanations, explain what reported details could fit each, say whether it may be serious, and recommend emergency, urgent, or routine consultation. Also give general, non-prescriptive management guidance and sensible next steps in a separate management field. This is informational guidance, not a disease-specific treatment plan. Never present a possibility as a diagnosis, prescribe medication or dosage, promise a cure, or say that a symptom is definitely harmless. If the information is too limited, say so and recommend a clinician rather than guessing; management should then focus on getting evaluated, not speculating about treatment. For emergencies, direct the patient to emergency services immediately.
+
+If the patient reports a current emergency warning sign (for example severe trouble breathing, chest pain, stroke signs, unconsciousness, severe bleeding, seizure, poisoning/overdose, or imminent self-harm), tell them to call 112 in India or their local emergency number immediately. Be direct and do not continue routine questions.
+
+Return ONLY valid JSON with these keys: {"reply":"patient-facing response", "profile":{"age":"...","symptoms":"...","duration":"...","severity":"...","history":"...","medications":"...","allergies":"..."}, "assessment":"possible explanations and why they may fit, or empty", "management":"general management guidance and practical next steps, or empty", "recommendation":"emergency/urgent/routine recommendation or empty", "assessment_complete":true/false, "emergency":true/false}. Profile values are cumulative, preserve useful detail, and use empty strings for unknown fields. Escape JSON strings correctly.'''
+
+
+async def gemini_reply(history: list[dict[str, str]], user_text: str, session_profile: dict[str, str], language: str, face_observation: str = "") -> dict[str, Any]:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY"),
+        http_options=types.HttpOptions(
+            timeout=12000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    ).aio
+    transcript = "\n".join(f"{m['role']}: {m['text']}" for m in history[-12:])
+    patient_facts = json.dumps(session_profile, ensure_ascii=False)
+    prompt = (
+        f"{SYSTEM}\n\nThe user's selected conversation language is {LANGUAGE_NAMES.get(language, 'English')} ({language})."
+        f"Write every patient-facing reply naturally in {LANGUAGE_NAMES.get(language, 'English')} and its native script."
+        " Never use question marks or romanized text as a substitute for the selected language."
+        f"\n\nDetails already collected (update these, do not ask again): {patient_facts}"
+        f"\n\nOptional photo note (uncertain visual observation, not a measure of weakness or diagnosis): {face_observation or 'none'}"
+        f"\n\nRecent conversation:\n{transcript}\n\nPatient: {user_text}\n\nReturn the required JSON."
+    )
+    config = {"response_mime_type": "application/json"}
+    if MODEL.startswith("gemini-2.5"):
+        # Keep the interview responsive while retaining a small reasoning budget.
+        config["thinking_config"] = {"thinking_budget": 512}
+    deadline = asyncio.get_running_loop().time() + 15
+    try:
+        for attempt in range(3):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            try:
+                response = await asyncio.wait_for(
+                    client.models.generate_content(model=MODEL, contents=prompt, config=config),
+                    timeout=remaining,
+                )
+                break
+            except Exception as exc:
+                status_code = getattr(exc, "code", None)
+                kind = type(exc).__name__
+                logger.warning("Gemini request failed (%s; code=%s)", kind, status_code)
+                transient = (
+                    any(term in kind.lower() for term in ("connect", "network", "server"))
+                    or status_code in {408, 500, 502, 503, 504}
+                )
+                remaining = deadline - asyncio.get_running_loop().time()
+                if attempt < 2 and transient and remaining > 1.5:
+                    await asyncio.sleep(min(0.4 * (2 ** attempt), remaining / 3))
+                    continue
+                raise
+    finally:
+        await client.aclose()
+    raw = (response.text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+    # Tolerate a small amount of surrounding text if the model fails to follow JSON-only instructions.
+    if not raw.startswith("{"):
+        start_at, end_at = raw.find("{"), raw.rfind("}")
+        if start_at >= 0 and end_at > start_at:
+            raw = raw[start_at:end_at + 1]
+    result = json.loads(raw)
+    if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
+        raise ValueError("Gemini returned an invalid response")
+    return result
+
+
+LOCALIZED_QUESTIONS = {
+    "en-IN": ["Thanks for explaining that. When did it start, and has it changed since then?", "How much is it affecting you right now? You can use a 0–10 scale, or just say mild, moderate, or severe.", "So I can keep the guidance relevant, how old are you? You can skip this if you’d rather not say.", "Do you have any health conditions or relevant medical history I should include?", "Are you taking any medicines or supplements at the moment?", "And do you have any allergies, especially to medicines?"],
+    "hi-IN": ["बताने के लिए धन्यवाद। यह कब शुरू हुआ, और तब से इसमें कोई बदलाव आया है?", "अभी यह आपको कितना प्रभावित कर रहा है? आप 0 से 10 तक बता सकते हैं, या हल्का, मध्यम अथवा गंभीर कह सकते हैं।", "सही जानकारी देने के लिए, आपकी उम्र क्या है? चाहें तो यह बताना छोड़ सकते हैं।", "क्या आपकी कोई स्वास्थ्य समस्या या पुरानी बीमारी है जिसे मुझे शामिल करना चाहिए?", "क्या आप अभी कोई दवा या सप्लीमेंट लेते हैं?", "क्या आपको किसी चीज़ से, खासकर दवाओं से, एलर्जी है?"],
+    "mr-IN": ["सांगितल्याबद्दल धन्यवाद. हा त्रास कधी सुरू झाला? तेव्हापासून काही बदल झाला आहे का?", "सध्या याचा तुम्हाला किती त्रास होतो? ० ते १० मध्ये सांगा, किंवा सौम्य, मध्यम अथवा तीव्र असे सांगू शकता.", "योग्य माहिती देण्यासाठी, तुमचे वय किती आहे? नको असल्यास सांगणे टाळू शकता.", "तुम्हाला काही आजार किंवा वैद्यकीय इतिहास आहे का, जो मी नोंदवावा?", "तुम्ही सध्या औषधे किंवा पूरक आहार घेत आहात का?", "विशेषतः औषधांची काही ॲलर्जी आहे का?"],
+    "ta-IN": ["சொன்னதற்கு நன்றி. இது எப்போது தொடங்கியது? அதன் பிறகு ஏதேனும் மாற்றம் ஏற்பட்டதா?", "இப்போது இது உங்களை எந்த அளவுக்கு பாதிக்கிறது? 0 முதல் 10 வரை சொல்லலாம், அல்லது லேசானது, மிதமானது, கடுமையானது எனக் கூறலாம்.", "உங்களுக்கு பொருத்தமான தகவலை வழங்க, உங்கள் வயது என்ன? விருப்பமில்லையெனில் இதைத் தவிர்க்கலாம்.", "நான் சேர்த்துக்கொள்ள வேண்டிய உடல்நலப் பிரச்சினைகள் அல்லது மருத்துவ வரலாறு ஏதேனும் உள்ளதா?", "இப்போது ஏதேனும் மருந்துகள் அல்லது துணைச் சத்துப் பொருட்கள் எடுத்துக்கொள்கிறீர்களா?", "குறிப்பாக மருந்துகளுக்கு ஏதேனும் ஒவ்வாமை உள்ளதா?"],
+    "te-IN": ["చెప్పినందుకు ధన్యవాదాలు. ఇది ఎప్పుడు మొదలైంది? అప్పటి నుంచి ఏమైనా మార్పు ఉందా?", "ఇప్పుడు ఇది మిమ్మల్ని ఎంతగా ఇబ్బంది పెడుతోంది? 0 నుంచి 10 వరకు చెప్పవచ్చు లేదా స్వల్పం, మధ్యస్థం, తీవ్రమైనది అని చెప్పవచ్చు.", "మీకు తగిన సమాచారం ఇవ్వడానికి, మీ వయస్సు ఎంత? చెప్పకూడదనుకుంటే వదిలేయవచ్చు.", "నేను చేర్చాల్సిన ఆరోగ్య సమస్యలు లేదా వైద్య చరిత్ర ఏమైనా ఉన్నాయా?", "ప్రస్తుతం ఏవైనా మందులు లేదా సప్లిమెంట్లు తీసుకుంటున్నారా?", "ముఖ్యంగా మందుల వల్ల ఏవైనా అలర్జీలు ఉన్నాయా?"],
+    "bn-IN": ["জানানোর জন্য ধন্যবাদ। এটি কখন শুরু হয়েছে? তারপর থেকে কি কোনো পরিবর্তন হয়েছে?", "এখন এটি আপনাকে কতটা অসুবিধায় ফেলছে? ০–১০-এর মধ্যে বলতে পারেন, অথবা হালকা, মাঝারি বা তীব্র বলতে পারেন।", "আপনার জন্য প্রাসঙ্গিক তথ্য দিতে, আপনার বয়স কত? না চাইলে এড়িয়ে যেতে পারেন।", "আমার নথিভুক্ত করা উচিত এমন কোনো স্বাস্থ্য সমস্যা বা চিকিৎসার ইতিহাস আছে কি?", "আপনি কি এখন কোনো ওষুধ বা সাপ্লিমেন্ট নিচ্ছেন?", "বিশেষ করে ওষুধে কোনো অ্যালার্জি আছে কি?"],
+    "kn-IN": ["ತಿಳಿಸಿದ್ದಕ್ಕೆ ಧನ್ಯವಾದಗಳು. ಇದು ಯಾವಾಗ ಪ್ರಾರಂಭವಾಯಿತು? ಆಮೇಲೆ ಏನಾದರೂ ಬದಲಾವಣೆ ಆಗಿದೆಯೇ?", "ಈಗ ಇದು ನಿಮಗೆ ಎಷ್ಟು ತೊಂದರೆ ಉಂಟುಮಾಡುತ್ತಿದೆ? 0–10ರ ಮಟ್ಟದಲ್ಲಿ ಹೇಳಬಹುದು, ಅಥವಾ ಸೌಮ್ಯ, ಮಧ್ಯಮ, ತೀವ್ರ ಎಂದು ಹೇಳಬಹುದು.", "ನಿಮಗೆ ಸೂಕ್ತ ಮಾಹಿತಿ ನೀಡಲು, ನಿಮ್ಮ ವಯಸ್ಸು ಎಷ್ಟು? ಹೇಳಲು ಇಷ್ಟವಿಲ್ಲದಿದ್ದರೆ ಬಿಡಬಹುದು.", "ನಾನು ಸೇರಿಸಬೇಕಾದ ಆರೋಗ್ಯ ಸಮಸ್ಯೆಗಳು ಅಥವಾ ವೈದ್ಯಕೀಯ ಇತಿಹಾಸ ಏನಾದರೂ ಇದೆಯೇ?", "ಈಗ ಯಾವುದಾದರೂ ಔಷಧಿ ಅಥವಾ ಪೂರಕಗಳನ್ನು ತೆಗೆದುಕೊಳ್ಳುತ್ತಿದ್ದೀರಾ?", "ವಿಶೇಷವಾಗಿ ಔಷಧಿಗಳಿಗೆ ಯಾವುದಾದರೂ ಅಲರ್ಜಿ ಇದೆಯೇ?"],
+    "ml-IN": ["പറഞ്ഞതിന് നന്ദി. ഇത് എപ്പോഴാണ് തുടങ്ങിയത്? അതിനുശേഷം മാറ്റമുണ്ടായിട്ടുണ്ടോ?", "ഇപ്പോൾ ഇത് നിങ്ങളെ എത്രത്തോളം ബുദ്ധിമുട്ടിക്കുന്നു? 0–10 വരെ പറയാം, അല്ലെങ്കിൽ നേരിയതോ മിതമായതോ ഗുരുതരമോ എന്ന് പറയാം.", "നിങ്ങൾക്ക് അനുയോജ്യമായ വിവരം നൽകാൻ, നിങ്ങളുടെ പ്രായം എത്രയാണ്? പറയാൻ താൽപ്പര്യമില്ലെങ്കിൽ ഒഴിവാക്കാം.", "ഞാൻ ഉൾപ്പെടുത്തേണ്ട ആരോഗ്യപ്രശ്നങ്ങളോ ചികിത്സാ ചരിത്രമോ ഉണ്ടോ?", "ഇപ്പോൾ ഏതെങ്കിലും മരുന്നുകളോ സപ്ലിമെന്റുകളോ കഴിക്കുന്നുണ്ടോ?", "പ്രത്യേകിച്ച് മരുന്നുകളോട് എന്തെങ്കിലും അലർജിയുണ്ടോ?"],
+    "gu-IN": ["જણાવવા બદલ આભાર. આ તકલીફ ક્યારે શરૂ થઈ? ત્યારથી તેમાં કોઈ ફેરફાર થયો છે?", "હમણાં આ તમને કેટલી અસર કરે છે? ૦થી ૧૦ સુધી કહી શકો, અથવા હળવી, મધ્યમ કે ગંભીર કહી શકો.", "તમારા માટે યોગ્ય માહિતી આપવા, તમારી ઉંમર કેટલી છે? ન કહેવું હોય તો છોડી શકો છો.", "મારે નોંધવી જોઈએ એવી કોઈ સ્વાસ્થ્ય સમસ્યા કે તબીબી ઇતિહાસ છે?", "તમે અત્યારે કોઈ દવા કે પૂરક આહાર લો છો?", "ખાસ કરીને દવાઓથી કોઈ એલર્જી છે?"],
+    "pa-IN": ["ਦੱਸਣ ਲਈ ਧੰਨਵਾਦ। ਇਹ ਕਦੋਂ ਸ਼ੁਰੂ ਹੋਇਆ? ਉਸ ਤੋਂ ਬਾਅਦ ਕੋਈ ਬਦਲਾਅ ਆਇਆ ਹੈ?", "ਇਸ ਵੇਲੇ ਇਹ ਤੁਹਾਨੂੰ ਕਿੰਨਾ ਪਰੇਸ਼ਾਨ ਕਰ ਰਿਹਾ ਹੈ? 0 ਤੋਂ 10 ਤੱਕ ਦੱਸੋ ਜਾਂ ਹਲਕਾ, ਦਰਮਿਆਨਾ ਜਾਂ ਗੰਭੀਰ ਕਹੋ।", "ਤੁਹਾਡੇ ਲਈ ਢੁੱਕਵੀਂ ਜਾਣਕਾਰੀ ਦੇਣ ਵਾਸਤੇ, ਤੁਹਾਡੀ ਉਮਰ ਕਿੰਨੀ ਹੈ? ਨਾ ਦੱਸਣਾ ਚਾਹੋ ਤਾਂ ਛੱਡ ਸਕਦੇ ਹੋ।", "ਕੀ ਤੁਹਾਨੂੰ ਕੋਈ ਸਿਹਤ ਸਮੱਸਿਆ ਜਾਂ ਪੁਰਾਣੀ ਬਿਮਾਰੀ ਹੈ ਜਿਸ ਨੂੰ ਮੈਂ ਸ਼ਾਮਲ ਕਰਾਂ?", "ਕੀ ਤੁਸੀਂ ਇਸ ਵੇਲੇ ਕੋਈ ਦਵਾਈ ਜਾਂ ਸਪਲੀਮੈਂਟ ਲੈਂਦੇ ਹੋ?", "ਖ਼ਾਸ ਕਰਕੇ ਦਵਾਈਆਂ ਤੋਂ ਕੋਈ ਐਲਰਜੀ ਹੈ?"],
+    "ur-IN": ["بتانے کا شکریہ۔ یہ کب شروع ہوا؟ اس کے بعد سے کوئی تبدیلی آئی ہے؟", "اس وقت یہ آپ کو کتنا متاثر کر رہا ہے؟ آپ صفر سے دس تک بتا سکتے ہیں، یا ہلکا، درمیانہ یا شدید کہہ سکتے ہیں۔", "آپ کے لیے موزوں معلومات دینے کے لیے، آپ کی عمر کیا ہے؟ اگر نہ بتانا چاہیں تو چھوڑ سکتے ہیں۔", "کیا آپ کو کوئی صحت کا مسئلہ یا طبی تاریخ ہے جسے مجھے شامل کرنا چاہیے؟", "کیا آپ اس وقت کوئی دوا یا سپلیمنٹ لیتے ہیں؟", "خاص طور پر دواؤں سے کوئی الرجی ہے؟"],
+}
+
+
+def basic_reply(session: dict[str, Any], message: str, first_message: bool) -> dict[str, Any]:
+    """A friendly collection-only fallback; it does not guess possible diseases."""
+    profile = session["profile"]
+    greeting = re.fullmatch(r"(?i)(?:hi|hello|hey|namaste|नमस्ते|हेलो|नमस्कार|salam)[!. ]*", message.strip())
+    if greeting:
+        localized_greeting = {
+            "en-IN": "Hello! What symptom or concern would you like help checking today?",
+            "hi-IN": "नमस्ते! आज आपको कौन सा लक्षण या परेशानी है?",
+            "mr-IN": "नमस्कार! आज तुम्हाला कोणता लक्षण किंवा समस्या आहे?",
+            "ta-IN": "வணக்கம்! இன்று உங்களுக்கு என்ன அறிகுறி அல்லது கவலை இருக்கிறது?",
+            "te-IN": "నమస్కారం! ఈ రోజు మీకు ఏ లక్షణం లేదా సమస్య ఉందో చెప్పండి?",
+            "bn-IN": "নমস্কার! আজ আপনার কোন লক্ষণ বা উদ্বেগ আছে?",
+            "kn-IN": "ನಮಸ್ಕಾರ! ಇಂದು ನಿಮಗೆ ಯಾವ ಲಕ್ಷಣ ಅಥವಾ ತೊಂದರೆ ಇದೆ?",
+            "ml-IN": "നമസ്കാരം! ഇന്ന് നിങ്ങളുടെ എന്ത് ലക്ഷണമോ പ്രശ്നമോ ആണ്?",
+            "gu-IN": "નમસ્તે! આજે તમને કયું લક્ષણ અથવા તકલીફ છે?",
+            "pa-IN": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਅੱਜ ਤੁਹਾਨੂੰ ਕਿਹੜਾ ਲੱਛਣ ਜਾਂ ਤਕਲੀਫ਼ ਹੈ?",
+            "ur-IN": "السلام علیکم! آج آپ کو کون سی علامت یا پریشانی ہے؟",
+        }.get(session.get("language"), "Hello! What symptom or concern would you like help checking today?")
+        session["pending"] = "symptoms"
+        return {"reply": localized_greeting, "profile": profile, "assessment_complete": False}
+    if STOP_REQUEST.search(message):
+        response = (
+            "Of course—we can stop here. I’ve put together the details you shared. "
+            "This demo isn’t connected to Gemini, so I can’t suggest possible causes. "
+            "Please use this summary when speaking with a healthcare professional."
+        )
+        session["pending"] = None
+        localized = {
+            "ta-IN": "சரி, இங்கே நிறுத்திக்கொள்வோம். நீங்கள் பகிர்ந்த தகவல்களைச் சுருக்கமாக வைத்துள்ளேன். இந்தச் சேவை Gemini-யுடன் இணைக்கப்படவில்லை; அதனால் சாத்தியமான காரணங்களைக் கூற முடியாது. இந்தச் சுருக்கத்தை ஒரு சுகாதார நிபுணரிடம் பகிரவும்.",
+            "te-IN": "సరే, ఇక్కడ ఆపుదాం. మీరు చెప్పిన వివరాలను సంక్షిప్తంగా ఉంచాను. ఈ సేవ Geminiకి అనుసంధానించబడలేదు, కాబట్టి సాధ్యమైన కారణాలను చెప్పలేను. ఈ సారాంశాన్ని వైద్య నిపుణుడితో పంచుకోండి.",
+            "bn-IN": "ঠিক আছে, আমরা এখানেই থামি। আপনার দেওয়া তথ্যের একটি সারাংশ রেখেছি। এই পরিষেবাটি Gemini-র সঙ্গে যুক্ত নয়, তাই সম্ভাব্য কারণ বলতে পারি না। অনুগ্রহ করে এই সারাংশটি একজন স্বাস্থ্যকর্মীকে দেখান।",
+            "kn-IN": "ಸರಿ, ಇಲ್ಲಿಗೆ ನಿಲ್ಲಿಸೋಣ. ನೀವು ಹಂಚಿಕೊಂಡ ವಿವರಗಳನ್ನು ಸಂಕ್ಷಿಪ್ತವಾಗಿ ಉಳಿಸಿದ್ದೇನೆ. ಈ ಸೇವೆ Geminiಗೆ ಸಂಪರ್ಕಗೊಂಡಿಲ್ಲ, ಆದ್ದರಿಂದ ಸಂಭವನೀಯ ಕಾರಣಗಳನ್ನು ಹೇಳಲು ಸಾಧ್ಯವಿಲ್ಲ. ಈ ಸಾರಾಂಶವನ್ನು ಆರೋಗ್ಯ ತಜ್ಞರೊಂದಿಗೆ ಹಂಚಿಕೊಳ್ಳಿ.",
+            "ml-IN": "ശരി, ഇവിടെ നിർത്താം. നിങ്ങൾ പങ്കുവെച്ച വിവരങ്ങൾ ചുരുക്കി ചേർത്തിട്ടുണ്ട്. ഈ സേവനം Gemini-യുമായി ബന്ധിപ്പിച്ചിട്ടില്ലാത്തതിനാൽ സാധ്യതയുള്ള കാരണങ്ങൾ പറയാനാവില്ല. ഈ സംഗ്രഹം ഒരു ആരോഗ്യപ്രവർത്തകനുമായി പങ്കിടുക.",
+            "gu-IN": "બરાબર, અહીં અટકીએ. તમે આપેલી માહિતીનો સારાંશ રાખ્યો છે. આ સેવા Gemini સાથે જોડાયેલી નથી, તેથી સંભવિત કારણો જણાવી શકતી નથી. આ સારાંશ આરોગ્ય નિષ્ણાત સાથે શેર કરો.",
+            "pa-IN": "ਠੀਕ ਹੈ, ਇੱਥੇ ਰੁਕਦੇ ਹਾਂ। ਤੁਹਾਡੇ ਵੱਲੋਂ ਸਾਂਝੀ ਕੀਤੀ ਜਾਣਕਾਰੀ ਦਾ ਸਾਰ ਰੱਖਿਆ ਹੈ। ਇਹ ਸੇਵਾ Gemini ਨਾਲ ਜੁੜੀ ਨਹੀਂ ਹੈ, ਇਸ ਲਈ ਸੰਭਾਵੀ ਕਾਰਨ ਨਹੀਂ ਦੱਸ ਸਕਦੀ। ਇਹ ਸਾਰ ਕਿਸੇ ਸਿਹਤ ਮਾਹਿਰ ਨਾਲ ਸਾਂਝਾ ਕਰੋ।",
+            "ur-IN": "ٹھیک ہے، ہم یہیں رک جاتے ہیں۔ آپ کی دی ہوئی معلومات کا خلاصہ تیار ہے۔ یہ سروس Gemini سے منسلک نہیں، اس لیے ممکنہ وجوہات نہیں بتا سکتی۔ براہِ کرم یہ خلاصہ کسی طبی ماہر سے شیئر کریں۔",
+            "hi-IN": "ठीक है, हम यहीं रुकते हैं। आपने जो जानकारी दी है, उसे मैंने संक्षेप में रखा है। यह सेवा Gemini से जुड़ी नहीं है, इसलिए मैं संभावित कारण नहीं बता सकता। कृपया इस सारांश पर किसी स्वास्थ्य पेशेवर से बात करें।",
+            "mr-IN": "ठीक आहे, आपण इथे थांबूया. तुम्ही दिलेली माहिती मी सारांशात ठेवली आहे. ही सेवा Gemini शी जोडलेली नसल्यामुळे संभाव्य कारणे सांगू शकत नाही. कृपया या सारांशाबद्दल आरोग्यतज्ज्ञांशी बोला.",
+        }.get(session.get("language"), response)
+        return {
+            "reply": localized, "profile": profile, "assessment": localized,
+            "management": localized,
+            "recommendation": "Discuss the reported symptoms with a healthcare professional. Seek urgent care if symptoms worsen; call 112 in India for an emergency.",
+            "assessment_complete": True,
+        }
+    if first_message and not profile.get("symptoms"):
+        profile["symptoms"] = message
+    elif session.get("pending"):
+        key = session["pending"]
+        existing = profile.get(key, "")
+        profile[key] = f"{existing}; {message}".strip("; ") if existing else message
+    session["pending"] = None
+
+    keys = [
+        ("duration", "Thanks for explaining that. When did it start, and has it changed since then?"),
+        ("severity", "How much is it affecting you right now? You can use a 0–10 scale, or just say mild, moderate, or severe."),
+        ("age", "So I can keep the guidance relevant, how old are you? You can skip this if you’d rather not say."),
+        ("history", "Do you have any health conditions or relevant medical history I should include?"),
+        ("medications", "Are you taking any medicines or supplements at the moment?"),
+        ("allergies", "And do you have any allergies, especially to medicines?"),
+    ]
+    questions = LOCALIZED_QUESTIONS.get(session.get("language", "en-IN"), LOCALIZED_QUESTIONS["en-IN"])
+    for (key, _), question in zip(keys, questions):
+        if not profile.get(key):
+            session["pending"] = key
+            return {"reply": question, "profile": profile, "assessment_complete": False}
+
+    response = (
+        "Thanks, that gives me a useful summary. I can help organize these details, but this demo is not connected "
+        "to Gemini, so I can’t responsibly suggest possible causes. Please discuss the symptoms with a healthcare "
+        "professional. If they become severe or worsen quickly, seek urgent help; call 112 in India for an emergency."
+    )
+    response = {
+        "ta-IN": "நன்றி, இது ஒரு சுருக்கத்தைத் தயாரிக்க உதவியது. இந்தச் சேவை Gemini-யுடன் இணைக்கப்படவில்லை; எனவே சாத்தியமான காரணங்களைக் கூற முடியாது. ஒரு சுகாதார நிபுணரிடம் பேசுங்கள். அறிகுறிகள் கடுமையாக இருந்தால் அல்லது வேகமாக மோசமானால் உடனடி உதவி பெறுங்கள்; இந்தியாவில் அவசரநிலைக்கு 112-ஐ அழைக்கவும்.",
+        "te-IN": "ధన్యవాదాలు, ఈ వివరాలు సారాంశం రూపొందించడానికి ఉపయోగపడ్డాయి. ఈ సేవ Geminiకి అనుసంధానించబడలేదు, కాబట్టి సాధ్యమైన కారణాలను చెప్పలేను. వైద్య నిపుణుడితో మాట్లాడండి. లక్షణాలు తీవ్రమైతే లేదా వేగంగా పెరిగితే వెంటనే సహాయం పొందండి; భారతదేశంలో అత్యవసర పరిస్థితికి 112కు కాల్ చేయండి.",
+        "bn-IN": "ধন্যবাদ, এতে একটি সারাংশ তৈরি করা গেল। এই পরিষেবাটি Gemini-র সঙ্গে যুক্ত নয়, তাই সম্ভাব্য কারণ বলতে পারি না। একজন স্বাস্থ্যকর্মীর সঙ্গে কথা বলুন। উপসর্গ গুরুতর হলে বা দ্রুত বাড়লে জরুরি সাহায্য নিন; ভারতে জরুরি অবস্থায় ১১২ নম্বরে ফোন করুন।",
+        "kn-IN": "ಧನ್ಯವಾದಗಳು, ಈ ಮಾಹಿತಿಯಿಂದ ಸಾರಾಂಶ ಸಿದ್ಧವಾಗಿದೆ. ಈ ಸೇವೆ Geminiಗೆ ಸಂಪರ್ಕಗೊಂಡಿಲ್ಲ, ಆದ್ದರಿಂದ ಸಂಭವನೀಯ ಕಾರಣಗಳನ್ನು ಹೇಳಲು ಸಾಧ್ಯವಿಲ್ಲ. ಆರೋಗ್ಯ ತಜ್ಞರೊಂದಿಗೆ ಮಾತನಾಡಿ. ಲಕ್ಷಣಗಳು ತೀವ್ರವಾದರೆ ಅಥವಾ ಬೇಗ ಹದಗೆಟ್ಟರೆ ತಕ್ಷಣ ಸಹಾಯ ಪಡೆಯಿರಿ; ಭಾರತದಲ್ಲಿ ತುರ್ತು ಪರಿಸ್ಥಿತಿಗೆ 112ಕ್ಕೆ ಕರೆ ಮಾಡಿ.",
+        "ml-IN": "നന്ദി, ഈ വിവരങ്ങൾ ഒരു സംഗ്രഹം തയ്യാറാക്കാൻ സഹായിച്ചു. ഈ സേവനം Gemini-യുമായി ബന്ധിപ്പിച്ചിട്ടില്ലാത്തതിനാൽ സാധ്യതയുള്ള കാരണങ്ങൾ പറയാനാവില്ല. ഒരു ആരോഗ്യപ്രവർത്തകനോട് സംസാരിക്കുക. ലക്ഷണങ്ങൾ ഗുരുതരമാകുകയോ വേഗത്തിൽ വഷളാകുകയോ ചെയ്താൽ ഉടൻ സഹായം തേടുക; ഇന്ത്യയിൽ അടിയന്തരാവസ്ഥയ്ക്ക് 112 വിളിക്കുക.",
+        "gu-IN": "આભાર, આ માહિતીથી સારાંશ તૈયાર થયો. આ સેવા Gemini સાથે જોડાયેલી નથી, તેથી સંભવિત કારણો કહી શકતી નથી. આરોગ્ય નિષ્ણાત સાથે વાત કરો. લક્ષણો ગંભીર થાય અથવા ઝડપથી વધે તો તાત્કાલિક મદદ લો; ભારતમાં કટોકટી માટે 112 પર ફોન કરો.",
+        "pa-IN": "ਧੰਨਵਾਦ, ਇਸ ਜਾਣਕਾਰੀ ਨਾਲ ਸਾਰ ਤਿਆਰ ਹੋ ਗਿਆ ਹੈ। ਇਹ ਸੇਵਾ Gemini ਨਾਲ ਜੁੜੀ ਨਹੀਂ ਹੈ, ਇਸ ਲਈ ਸੰਭਾਵੀ ਕਾਰਨ ਨਹੀਂ ਦੱਸ ਸਕਦੀ। ਕਿਸੇ ਸਿਹਤ ਮਾਹਿਰ ਨਾਲ ਗੱਲ ਕਰੋ। ਲੱਛਣ ਗੰਭੀਰ ਹੋਣ ਜਾਂ ਤੇਜ਼ੀ ਨਾਲ ਵਿਗੜਨ ਤਾਂ ਤੁਰੰਤ ਮਦਦ ਲਵੋ; ਭਾਰਤ ਵਿੱਚ ਐਮਰਜੈਂਸੀ ਲਈ 112 ਤੇ ਕਾਲ ਕਰੋ।",
+        "ur-IN": "شکریہ، اس معلومات سے خلاصہ تیار ہوا۔ یہ سروس Gemini سے منسلک نہیں، اس لیے ممکنہ وجوہات نہیں بتا سکتی۔ کسی طبی ماہر سے بات کریں۔ علامات شدید ہوں یا تیزی سے بگڑیں تو فوری مدد لیں؛ بھارت میں ہنگامی حالت کے لیے 112 پر کال کریں۔",
+        "hi-IN": "धन्यवाद, इससे सारांश बनाने में मदद मिली। यह सेवा Gemini से जुड़ी नहीं है, इसलिए मैं संभावित कारण नहीं बता सकता। कृपया किसी स्वास्थ्य पेशेवर से बात करें। लक्षण गंभीर हों या तेज़ी से बिगड़ें तो तुरंत मदद लें; भारत में आपात स्थिति में 112 पर कॉल करें।",
+        "hi-IN": "धन्यवाद, इससे सारांश बनाने में मदद मिली। यह सेवा Gemini से जुड़ी नहीं है, इसलिए मैं संभावित कारण नहीं बता सकता। कृपया किसी स्वास्थ्य पेशेवर से बात करें। लक्षण गंभीर हों या तेज़ी से बिगड़ें तो तुरंत मदद लें; भारत में आपात स्थिति में 112 पर कॉल करें।",
+        "mr-IN": "धन्यवाद, या माहितीमुळे सारांश तयार करता आला. ही सेवा Gemini शी जोडलेली नसल्यामुळे संभाव्य कारणे सांगू शकत नाही. कृपया आरोग्यतज्ज्ञांशी बोला. त्रास गंभीर झाला किंवा झपाट्याने वाढला तर तातडीने मदत घ्या; भारतात आपत्कालीन स्थितीत 112 वर कॉल करा.",
+    }.get(session.get("language"), response)
+    return {
+        "reply": response, "profile": profile, "assessment": response,
+        "management": "Arrange a clinician consultation to discuss appropriate care; seek urgent care if symptoms worsen. Call 112 in India for an emergency.",
+        "recommendation": "Arrange a clinician consultation; seek urgent care if symptoms worsen. Call 112 in India for an emergency.",
+        "assessment_complete": True,
+    }
+
+
+@app.post("/api/turn")
+async def turn(body: TurnBody):
+    session = SESSIONS.get(body.session_id)
+    if not session:
+        raise HTTPException(404, "This conversation has expired. Please start a new one.")
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "Please say or type a message.")
+
+    first_message = len(session["history"]) == 1
+    session["language"] = body.language
+    session["history"].append({"role": "user", "text": message})
+    if emergency(message):
+        prior = session["profile"].get("symptoms", "")
+        session["profile"]["symptoms"] = f"{prior}; {message}".strip("; ") if prior else message
+        english_emergency = (
+            "That could be an emergency. Please call 112 in India now, or your local emergency number. "
+            "Please don’t wait for this chat. If possible, ask someone nearby to stay with you."
+        )
+        reply = {
+            "hi-IN": "यह आपात स्थिति हो सकती है। भारत में अभी 112 पर कॉल करें, या अपने स्थानीय आपात नंबर पर कॉल करें। इस चैट का इंतज़ार न करें। हो सके तो किसी पास के व्यक्ति से अपने साथ रहने को कहें।",
+            "mr-IN": "ही आपत्कालीन स्थिती असू शकते. भारतात आत्ताच 112 वर किंवा स्थानिक आपत्कालीन क्रमांकावर कॉल करा. या चॅटची वाट पाहू नका. शक्य असल्यास जवळच्या व्यक्तीला तुमच्यासोबत थांबायला सांगा.",
+            "ta-IN": "இது அவசரநிலையாக இருக்கலாம். இந்தியாவில் இப்போதே 112 அல்லது உங்கள் உள்ளூர் அவசர எண்ணை அழைக்கவும். இந்த உரையாடலுக்காகக் காத்திருக்க வேண்டாம். முடிந்தால் அருகிலுள்ள ஒருவரை உங்களுடன் இருக்கச் சொல்லுங்கள்.",
+            "te-IN": "ఇది అత్యవసర పరిస్థితి కావచ్చు. భారతదేశంలో ఇప్పుడే 112కు లేదా మీ స్థానిక అత్యవసర నంబరుకు కాల్ చేయండి. ఈ చాట్ కోసం వేచి ఉండకండి. వీలైతే దగ్గరలో ఉన్నవారిని మీతో ఉండమని అడగండి.",
+            "bn-IN": "এটি জরুরি অবস্থা হতে পারে। ভারতে এখনই ১১২ বা আপনার স্থানীয় জরুরি নম্বরে ফোন করুন। এই চ্যাটের জন্য অপেক্ষা করবেন না। সম্ভব হলে কাছের কাউকে আপনার সঙ্গে থাকতে বলুন।",
+            "kn-IN": "ಇದು ತುರ್ತು ಪರಿಸ್ಥಿತಿಯಾಗಿರಬಹುದು. ಭಾರತದಲ್ಲಿ ಈಗಲೇ 112ಕ್ಕೆ ಅಥವಾ ನಿಮ್ಮ ಸ್ಥಳೀಯ ತುರ್ತು ಸಂಖ್ಯೆಗೆ ಕರೆ ಮಾಡಿ. ಈ ಚಾಟ್‌ಗಾಗಿ ಕಾಯಬೇಡಿ. ಸಾಧ್ಯವಾದರೆ ಹತ್ತಿರದ ಯಾರಾದರೂ ನಿಮ್ಮ ಜೊತೆ ಇರಲು ಹೇಳಿ.",
+            "ml-IN": "ഇത് അടിയന്തരാവസ്ഥയായിരിക്കാം. ഇന്ത്യയിൽ ഇപ്പോൾ തന്നെ 112-ലോ നിങ്ങളുടെ പ്രാദേശിക അടിയന്തര നമ്പറിലോ വിളിക്കുക. ഈ ചാറ്റിനായി കാത്തിരിക്കരുത്. കഴിയുമെങ്കിൽ അടുത്തുള്ള ഒരാളോട് നിങ്ങളോടൊപ്പം ഇരിക്കാൻ പറയുക.",
+            "gu-IN": "આ કટોકટી હોઈ શકે છે. ભારતમાં હમણાં જ 112 અથવા તમારા સ્થાનિક કટોકટી નંબર પર ફોન કરો. આ ચેટની રાહ ન જુઓ. શક્ય હોય તો નજીકની વ્યક્તિને તમારી સાથે રહેવા કહો.",
+            "pa-IN": "ਇਹ ਐਮਰਜੈਂਸੀ ਹੋ ਸਕਦੀ ਹੈ। ਭਾਰਤ ਵਿੱਚ ਹੁਣੇ 112 ਜਾਂ ਆਪਣੇ ਸਥਾਨਕ ਐਮਰਜੈਂਸੀ ਨੰਬਰ ਤੇ ਕਾਲ ਕਰੋ। ਇਸ ਚੈਟ ਦੀ ਉਡੀਕ ਨਾ ਕਰੋ। ਹੋ ਸਕੇ ਤਾਂ ਨੇੜੇ ਕਿਸੇ ਨੂੰ ਆਪਣੇ ਨਾਲ ਰਹਿਣ ਲਈ ਕਹੋ।",
+            "ur-IN": "یہ ہنگامی حالت ہو سکتی ہے۔ بھارت میں ابھی 112 یا اپنے مقامی ہنگامی نمبر پر کال کریں۔ اس چیٹ کا انتظار نہ کریں۔ اگر ممکن ہو تو کسی قریبی شخص سے اپنے ساتھ رہنے کو کہیں۔",
+        }.get(session["language"], english_emergency)
+        result = {"reply": reply, "profile": session["profile"], "assessment": reply,
+                  "management": reply,
+                  "recommendation": "Call 112 in India or your local emergency number now.",
+                  "assessment_complete": True, "emergency": True}
+    elif gemini_configured():
+        try:
+            result = await gemini_reply(session["history"][:-1], message, session["profile"], session["language"], session.get("face_observation", ""))
+        except Exception as exc:
+            logger.warning("Gemini turn ended without assessment (%s)", type(exc).__name__)
+            status_code = getattr(exc, "code", None)
+            if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+                reply = "I’m sorry, the reply is taking too long, so I haven’t assessed your symptoms yet. I’ve kept what you shared. Please try once more, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
+            elif status_code == 429:
+                reply = "The service has reached its request limit for now, so I haven’t assessed your symptoms yet. I’ve kept what you shared. Please wait a little before trying again, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
+            elif status_code == 503:
+                reply = "The health information service is temporarily busy, so I haven’t assessed your symptoms yet. I’ve kept what you shared. Please try again shortly, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
+            else:
+                reply = "I’m having trouble getting a response, so I haven’t assessed your symptoms yet. I’ve kept what you shared—please try again, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
+            result = basic_reply(session, message, first_message)
+    else:
+        result = basic_reply(session, message, first_message)
+
+    if isinstance(result.get("profile"), dict):
+        for key in PROFILE_FIELDS:
+            value = result["profile"].get(key)
+            if isinstance(value, str) and value.strip():
+                session["profile"][key] = value.strip()
+    session["done"] = bool(result.get("assessment_complete"))
+    if session["done"]:
+        session["assessment"] = str(result.get("assessment") or result["reply"])
+        session["management"] = str(result.get("management") or "Discuss appropriate care and next steps with a qualified healthcare professional.")
+        session["recommendation"] = str(result.get("recommendation") or "Refer to the care recommendation in the conversation.")
+    session["history"].append({"role": "assistant", "text": result["reply"]})
+    return {
+        "reply": result["reply"], "profile": session["profile"],
+        "assessment_complete": session["done"], "emergency": bool(result.get("emergency")),
+        "language": session["language"],
+    }
+
+
+@app.post("/api/stop")
+def stop_conversation(body: StopBody):
+    session = SESSIONS.get(body.session_id)
+    if not session:
+        raise HTTPException(404, "This conversation has expired. Please start a new one.")
+    localized = {
+        "hi-IN": "चर्चा रोक दी गई है। जो जानकारी आपने साझा की है उसका सारांश PDF में उपलब्ध है। तुरंत मदद चाहिए तो 112 पर कॉल करें।",
+        "mr-IN": "चर्चा थांबवली आहे. तुम्ही दिलेल्या माहितीचा सारांश PDF मध्ये उपलब्ध आहे. लगेच मदतीची गरज असल्यास 112 वर कॉल करा.",
+        "ta-IN": "உரையாடல் நிறுத்தப்பட்டது. நீங்கள் பகிர்ந்த தகவலின் சுருக்கம் PDF வடிவில் பதிவிறக்கம் செய்யலாம். உடனடி உதவி தேவை என்றால் 112-ஐ அழைக்கவும்.",
+        "te-IN": "చర్చను ఆపేసాం. మీరు పంచుకున్న సమాచార సారాంశం PDFలో డౌన్లోడ్ చేయడానికి అందుబాటులో ఉంది. వెంటనే సహాయం కావాలంటే 112కు కాల్ చేయండి.",
+    }.get(session["language"], "The conversation has been stopped. A summary of what you shared is ready to download. Call 112 in India now if you need urgent help.")
+    session["done"] = True
+    session["assessment"] = str(session["assessment"] or localized)
+    session["management"] = str(session["management"] or "Discuss the reported symptoms and appropriate next steps with a qualified healthcare professional.")
+    session["recommendation"] = str(session["recommendation"] or "Seek a clinician consultation; seek urgent care if symptoms worsen.")
+    session["history"].append({"role": "assistant", "text": localized})
+    return {"reply": localized, "assessment_complete": True, "profile": session["profile"], "language": session["language"]}
+
+
+@app.post("/api/report")
+def report(body: ReportBody):
+    session = SESSIONS.get(body.session_id)
+    if not session:
+        raise HTTPException(404, "This conversation has expired. Please start a new one.")
+    if not session["done"]:
+        raise HTTPException(409, "Finish the conversation before downloading a summary.")
+
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="Section", parent=styles["Heading2"], textColor=colors.HexColor("#167c74"), spaceBefore=12, spaceAfter=6))
+    styles.add(ParagraphStyle(name="ReportBody", parent=styles["BodyText"], leading=15, spaceAfter=7))
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=.7 * inch, leftMargin=.7 * inch,
+                            topMargin=.65 * inch, bottomMargin=.65 * inch)
+    story = [Paragraph("Patient Care · Symptom Summary", styles["Title"]),
+             Paragraph(f"Prepared {datetime.now().strftime('%d %b %Y, %H:%M')}", styles["BodyText"]), Spacer(1, 12),
+             Paragraph("Patient information", styles["Section"])]
+    for key in PROFILE_FIELDS:
+        value = session["profile"].get(key) or "Not provided"
+        story.append(Paragraph(f"<b>{FIELD_LABELS[key]}:</b> {safe_para(value)}", styles["ReportBody"]))
+    if session.get("face_observation"):
+        story.extend([
+            Paragraph("Optional photo observation (not a weakness measurement)", styles["Section"]),
+            Paragraph(safe_para(session["face_observation"]), styles["ReportBody"]),
+        ])
+    story.extend([
+        Paragraph("Possible conditions (unconfirmed)", styles["Section"]),
+        Paragraph(safe_para(session["assessment"] or "No assessment was provided."), styles["ReportBody"]),
+        Paragraph("General management and next steps", styles["Section"]),
+        Paragraph(safe_para(session.get("management") or "Discuss appropriate care and next steps with a qualified healthcare professional."), styles["ReportBody"]),
+        Paragraph("Consultation recommendation", styles["Section"]),
+        Paragraph(safe_para(session["recommendation"] or "Consult a qualified healthcare professional."), styles["ReportBody"]),
+        Paragraph("Medical disclaimer", styles["Section"]),
+        Paragraph("This AI-generated summary is for discussion with a qualified healthcare professional. Possible conditions are unconfirmed and are not a diagnosis. It does not replace medical evaluation. No medicine or dosage is prescribed. For severe or rapidly worsening symptoms, seek emergency care; in India call 112.", styles["ReportBody"]),
+    ])
+    doc.build(story)
+    buffer.seek(0)
+    return StreamingResponse(buffer, media_type="application/pdf",
+                             headers={"Content-Disposition": "attachment; filename=patient-care-symptom-report.pdf"})
+
+
+def safe_para(value: Any) -> str:
+    return escape(str(value)).replace("\n", "<br/>")

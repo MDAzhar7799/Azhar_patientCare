@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f7fb"><title>Patient Care — Symptom Assistant</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3">
+</head>
+<body>
+  <header class="topbar"><a class="brand" href="/"><span class="brandmark">✚</span><span>Patient Care</span></a><span class="privacy"><i></i> Patient check-in</span></header>
+  <main class="layout">
+    <section class="welcome"><div class="eyebrow">A CALMER WAY TO CHECK IN</div><h1>Your health,<br>one step at a <em>time.</em></h1><p>Begin with a camera photo, then tell Patient Care what you’re experiencing. You’ll get a clear summary to share with a healthcare professional.</p><div class="notice"><span>ⓘ</span><p><b>For information, not diagnosis.</b><br>A face photo cannot measure overall weakness or rule out a stroke.</p></div><div class="emergency-note"><b>Sudden face or arm weakness, facial drooping, or trouble speaking?</b><br>Call <strong>112</strong> in India now. Don’t wait for a photo check.</div><section class="preferences-panel" aria-label="Conversation settings"><div class="preferences-title"><span class="preferences-icon">⚙</span><div><b>Conversation settings</b><small>Choose how Patient Care speaks</small></div></div>
+      <div class="voice-settings">
+        <label class="setting language-setting"><span class="setting-title">◉ &nbsp;Language</span><select id="language" aria-label="Conversation language">
+          <option value="en-IN">English</option><option value="hi-IN">हिन्दी</option><option value="ta-IN">தமிழ்</option><option value="te-IN">తెలుగు</option><option value="bn-IN">বাংলা</option><option value="mr-IN">मराठी</option><option value="kn-IN">ಕನ್ನಡ</option><option value="ml-IN">മലയാളം</option><option value="gu-IN">ગુજરાતી</option><option value="pa-IN">ਪੰਜਾਬੀ</option><option value="ur-IN">اردو</option>
+        </select></label>
+        <label class="setting voice-mode-setting"><span class="setting-title">◖ &nbsp;Voice style</span><select id="voice-mode" aria-label="Voice style"><option value="default">Default voice</option><option value="female">Female voice</option></select></label>
+        <label class="setting speed-control"><span class="setting-title">↗ &nbsp;Voice speed</span><span class="speed-row"><input id="speed" type="range" min="0.75" max="1.25" step="0.05" value="1" aria-label="Voice speed"><span id="speed-value">1.00×</span></span></label>
+      </div>
+      <div id="voice-note" class="voice-note" aria-live="polite">Voice availability depends on your browser.</div>
+</section></section>
+    <section class="chat-card" aria-label="Patient Care patient check-in">
+      <div class="card-head"><div class="avatar">✚</div><div><b>Patient Care check-in</b><small><span class="online"></span> Start with the camera</small></div><button class="reset" id="reset" title="Start a new check-in">↻</button></div>
+      <div class="stepper" aria-label="Three-step check-in">
+        <div class="step active" data-step="camera"><span>1</span><b>Photo check</b></div><div class="step-line"></div>
+        <div class="step" data-step="symptoms"><span>2</span><b>Symptoms</b></div><div class="step-line"></div>
+        <div class="step" data-step="report"><span>3</span><b>PDF summary</b></div>
+      </div>
+
+      <section id="face-stage" class="face-stage">
+        <div class="stage-kicker">STEP 1 OF 3 · BEGIN WITH A PHOTO</div><h2>Start with a face photo</h2>
+        <p class="stage-intro">Take a front-facing photo with a natural smile to begin. Patient Care can only comment on a clearly visible difference in facial appearance—it cannot measure muscle weakness or diagnose a stroke.</p>
+        <div class="camera-safety"><b>Please don’t use the camera if symptoms are sudden.</b> New facial drooping, arm weakness, or speech trouble can be an emergency even if a photo looks normal. Call 112 in India now.</div>
+        <div class="camera-workspace">
+          <div id="camera-placeholder" class="camera-placeholder"><div class="camera-glyph">◎</div><b>Your camera preview will appear here</b><span>Face the camera in good light and smile naturally.</span></div>
+          <div id="camera-live" class="camera-live" hidden><video id="camera-video" autoplay playsinline muted></video><button id="capture-photo" class="primary-button">Capture photo</button></div>
+        </div>
+        <div class="camera-actions"><button id="camera-start" class="primary-button">Start camera check</button><button id="skip-photo" class="quiet-button">Continue without a photo</button></div>
+        <div id="camera-status" class="camera-status" aria-live="polite"></div>
+        <canvas id="face-canvas" hidden></canvas>
+        <div id="photo-preview" class="photo-preview" hidden><img id="photo-image" alt="Your captured photo preview"><div class="consent-box"><label><input id="photo-consent" type="checkbox"> I agree to send this photo to Google’s Gemini API for this one-time visual check.</label><small>The app won’t save the image in your session or PDF. The observation may be included in the PDF summary.</small></div><div class="camera-actions"><button id="analyze-photo" class="primary-button" disabled>Check visible appearance</button><button id="retake-photo" class="quiet-button">Retake photo</button></div></div>
+        <div id="face-result" class="face-result" hidden><div class="result-label">LIMITED VISUAL OBSERVATION</div><p id="face-observation"></p><div class="camera-safety">A photo cannot test strength or rule out an emergency. If new weakness or speech trouble is present, call 112.</div><button id="continue-chat" class="primary-button">Continue to symptom questions</button></div>
+      </section>
+
+      <section id="interview-stage" hidden>
+        <div class="messages" id="messages" aria-live="polite"><div class="empty-state" id="empty"><div class="wave-icon">〰</div><h2>Let’s start with you</h2><p>Tap the microphone to share what’s bothering you, or type below.</p></div></div>
+        <div class="transcript" id="transcript" hidden></div>
+        <div class="compose"><textarea id="input" rows="1" placeholder="What’s been going on? Take your time…" aria-label="Your message"></textarea><button id="send" class="send" aria-label="Send message">↑</button></div>
+        <div id="voice-visualizer" class="voice-visualizer" data-state="idle" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+        <div id="voice-status" class="voice-status" aria-live="polite">Tap the microphone to start voice mode</div>
+        <div class="controls"><button id="mic" class="mic"><span class="mic-symbol">🎙</span><span id="mic-label">Start voice mode</span></button><button id="stop-conversation" class="stop-conversation" type="button">■ Stop conversation</button><span class="hint">Choose your language above before speaking</span></div>
+        <div class="card-foot"><span>AI guidance can be inaccurate.</span><button id="download" disabled>⇩ &nbsp;Download summary</button></div>
+      </section>
+    </section>
+  </main>
+  <footer>Patient Care is an informational tool, not a medical diagnosis. Always consult a qualified healthcare professional.</footer>
+  <script src="/static/app.js?v=3"></script>
+</body></html>
