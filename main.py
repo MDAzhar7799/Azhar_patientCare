@@ -27,8 +27,9 @@ logger = logging.getLogger("patient-care")
 app = FastAPI(title="Patient Care Symptom Assistant")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 SESSIONS: dict[str, dict[str, Any]] = {}
-_RAW_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-MODEL = "gemini-2.5-flash" if _RAW_MODEL == "gemini-3.8-flash" else _RAW_MODEL
+_RAW_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+MODEL = "gemini-3.5-flash-lite" if _RAW_MODEL in {"gemini-2.5-flash", "gemini-3.8-flash"} else _RAW_MODEL
+FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite")
 PROFILE_FIELDS = ("age", "symptoms", "duration", "severity", "history", "medications", "allergies")
 LANGUAGE_NAMES = {
     "en-IN": "English", "hi-IN": "Hindi (Devanagari script)", "ta-IN": "Tamil (Tamil script)",
@@ -250,31 +251,34 @@ async def gemini_reply(history: list[dict[str, str]], user_text: str, session_pr
     if MODEL.startswith("gemini-2.5"):
         # Keep the interview responsive while retaining a small reasoning budget.
         config["thinking_config"] = {"thinking_budget": 512}
-    deadline = asyncio.get_running_loop().time() + 15
+    deadline = asyncio.get_running_loop().time() + 18
+    candidate_models = [MODEL, *(m for m in FALLBACK_MODELS if m != MODEL)]
     try:
-        for attempt in range(3):
+        response = None
+        last_exc: Exception | None = None
+        for model_name in candidate_models:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
             try:
                 response = await asyncio.wait_for(
-                    client.models.generate_content(model=MODEL, contents=prompt, config=config),
+                    client.models.generate_content(model=model_name, contents=prompt, config=config),
                     timeout=remaining,
                 )
                 break
             except Exception as exc:
+                last_exc = exc
                 status_code = getattr(exc, "code", None)
                 kind = type(exc).__name__
-                logger.warning("Gemini request failed (%s; code=%s)", kind, status_code)
-                transient = (
+                logger.warning("Gemini request failed on %s (%s; code=%s)", model_name, kind, status_code)
+                retryable = (
                     any(term in kind.lower() for term in ("connect", "network", "server"))
-                    or status_code in {408, 500, 502, 503, 504}
+                    or status_code in {404, 408, 429, 500, 502, 503, 504}
                 )
-                remaining = deadline - asyncio.get_running_loop().time()
-                if attempt < 2 and transient and remaining > 1.5:
-                    await asyncio.sleep(min(0.4 * (2 ** attempt), remaining / 3))
-                    continue
-                raise
+                if not retryable:
+                    raise
+        if response is None and last_exc is not None:
+            raise last_exc
     finally:
         await client.aclose()
     raw = (response.text or "").strip()
