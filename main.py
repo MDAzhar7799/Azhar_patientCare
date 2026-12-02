@@ -27,7 +27,8 @@ logger = logging.getLogger("patient-care")
 app = FastAPI(title="Patient Care Symptom Assistant")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 SESSIONS: dict[str, dict[str, Any]] = {}
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+_RAW_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+MODEL = "gemini-2.5-flash" if _RAW_MODEL == "gemini-3.8-flash" else _RAW_MODEL
 PROFILE_FIELDS = ("age", "symptoms", "duration", "severity", "history", "medications", "allergies")
 LANGUAGE_NAMES = {
     "en-IN": "English", "hi-IN": "Hindi (Devanagari script)", "ta-IN": "Tamil (Tamil script)",
@@ -87,14 +88,51 @@ class TurnBody(BaseModel):
     session_id: str = Field(min_length=1)
     message: str = Field(min_length=1, max_length=4000)
     language: str = Field(default="en-IN", pattern=r"^(en-IN|hi-IN|ta-IN|te-IN|bn-IN|mr-IN|kn-IN|ml-IN|gu-IN|pa-IN|ur-IN)$")
+    state: dict[str, Any] | None = None
 
 
 class ReportBody(BaseModel):
     session_id: str = Field(min_length=1)
+    state: dict[str, Any] | None = None
 
 
 class StopBody(BaseModel):
     session_id: str = Field(min_length=1)
+    state: dict[str, Any] | None = None
+
+
+def get_or_restore_session(session_id: str, state: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    session = SESSIONS.get(session_id)
+    if session is not None:
+        return session
+    if not isinstance(state, dict):
+        return None
+    raw_history = state.get("history") if isinstance(state.get("history"), list) else []
+    history = [
+        {"role": str(item.get("role", "user")), "text": str(item.get("text", ""))}
+        for item in raw_history[-40:]
+        if isinstance(item, dict) and item.get("text")
+    ]
+    raw_profile = state.get("profile") if isinstance(state.get("profile"), dict) else {}
+    profile = {
+        key: str(raw_profile[key]).strip()
+        for key in PROFILE_FIELDS
+        if isinstance(raw_profile.get(key), str) and raw_profile[key].strip()
+    }
+    lang = state.get("language") if state.get("language") in LANGUAGE_NAMES else "en-IN"
+    restored = {
+        "history": history,
+        "profile": profile,
+        "pending": state.get("pending") if isinstance(state.get("pending"), str) else None,
+        "assessment": str(state.get("assessment") or ""),
+        "management": str(state.get("management") or ""),
+        "recommendation": str(state.get("recommendation") or ""),
+        "done": bool(state.get("done")),
+        "language": lang,
+        "face_observation": str(state.get("face_observation") or "").strip(),
+    }
+    SESSIONS[session_id] = restored
+    return restored
 
 
 @app.get("/")
@@ -126,7 +164,7 @@ def start(body: StartBody):
         "profile": {}, "pending": None, "assessment": "", "management": "", "recommendation": "", "done": False,
         "language": body.language, "face_observation": body.face_observation.strip(),
     }
-    return {"session_id": sid, "reply": greeting, "language": body.language}
+    return {"session_id": sid, "reply": greeting, "language": body.language, "state": SESSIONS[sid]}
 
 
 FACE_CHECK_PROMPT = """You are a cautious visual information assistant, not a doctor. Inspect this single face photo only for a clearly visible difference in facial appearance. You cannot measure muscle strength, diagnose stroke, or determine whether a person is weak from a photo. Image angle, lighting, expression, and longstanding facial differences can mislead. Do not give a weakness score and do not say a normal-looking photo rules out stroke. In a few short sentences, say either that the photo is unclear / no reliable observation can be made, or neutrally describe only an obvious visible asymmetry. If obvious one-sided drooping is visible, say a photo cannot show when it began; if it is new or sudden, the person should call 112 in India or the local emergency number now. Also state that sudden face/arm weakness or speech trouble requires emergency care even if the photo looks normal. Reply naturally in {language}, using its native script. Do not replace the language with question marks or romanized text. Do not ask for another photo."""
@@ -176,11 +214,11 @@ async def face_check(body: FaceCheckBody):
     return {"observation": (response.text or "I could not make a reliable visual observation from this image.").strip(), "language": body.language}
 
 
-SYSTEM = '''You are Patient Care, a friendly and careful health-information assistant, not a clinician. Talk like a calm, thoughtful person: acknowledge what the patient said briefly, use everyday language, and ask only ONE useful follow-up question at a time. Avoid sounding like a form, repeating questions, or giving a long disclaimer in every turn. Let people share in their own order. When one answer contains several facts, capture all of them and do not ask again for information already shared. If they do not know or prefer not to answer, accept that and continue. Be warm without claiming to feel emotions. Treat any optional face-photo observation as uncertain, never as a measurement of strength or a diagnosis; ask the patient to confirm symptoms, and never use a normal-looking photo to rule out an emergency. Reply in the same language as the patient's latest message. Use the selected conversation language if the patient's words are ambiguous, and switch naturally when the patient switches language. Keep spoken replies concise.
+SYSTEM = '''You are Patient Care, a friendly and careful health-information assistant, not a clinician. Talk like a calm, thoughtful person: acknowledge what the patient said briefly, use everyday language, and ask only ONE useful follow-up question at a time tailored to the patient's specific symptom or problem. NEVER repeat a question that was already asked in Recent conversation or already answered in Details already collected. Avoid sounding like a form or giving a long disclaimer in every turn. Let people share in their own order. When one answer contains several facts, capture all of them and do not ask again for information already shared. If they do not know or prefer not to answer, accept that and continue. Be warm without claiming to feel emotions. Treat any optional face-photo observation as uncertain, never as a measurement of strength or a diagnosis; ask the patient to confirm symptoms, and never use a normal-looking photo to rule out an emergency. Reply in the same language as the patient's latest message. Use the selected conversation language if the patient's words are ambiguous, and switch naturally when the patient switches language. Keep spoken replies concise.
 
-Learn what is relevant about age, symptoms and location, onset/duration, severity/impact, medical history, medications, and allergies. Focus first on clarifying the main concern and any safety signals. Answer simple questions briefly when asked, then gently return to the interview if appropriate. If the patient asks to stop or wants an assessment, do not force missing details; clearly mention what is unknown.
+Learn what is relevant about the patient's specific problem (location, onset/duration, triggers, associated symptoms, severity/impact) as well as age, medical history, medications, and allergies when relevant. Focus first on clarifying the main concern and any safety signals. Answer simple questions briefly when asked, then gently return to the interview if appropriate. If the patient asks to stop or wants an assessment, do not force missing details; clearly mention what is unknown.
 
-When enough context is available or the patient asks for an assessment, provide at most three POSSIBLE, UNCONFIRMED explanations, explain what reported details could fit each, say whether it may be serious, and recommend emergency, urgent, or routine consultation. Also give general, non-prescriptive management guidance and sensible next steps in a separate management field. This is informational guidance, not a disease-specific treatment plan. Never present a possibility as a diagnosis, prescribe medication or dosage, promise a cure, or say that a symptom is definitely harmless. If the information is too limited, say so and recommend a clinician rather than guessing; management should then focus on getting evaluated, not speculating about treatment. For emergencies, direct the patient to emergency services immediately.
+Once you have enough context (typically after 3 to 5 focused exchanges, or sooner if the patient gave rich detail or asks for an assessment), set assessment_complete to true, provide at most three POSSIBLE, UNCONFIRMED explanations in assessment, explain what reported details could fit each, say whether it may be serious, and recommend emergency, urgent, or routine consultation. Also give general, non-prescriptive management guidance and sensible next steps in the management field. This is informational guidance, not a disease-specific treatment plan. Never present a possibility as a diagnosis, prescribe medication or dosage, promise a cure, or say that a symptom is definitely harmless. If the information is too limited, say so and recommend a clinician rather than guessing; management should then focus on getting evaluated, not speculating about treatment. For emergencies, direct the patient to emergency services immediately.
 
 If the patient reports a current emergency warning sign (for example severe trouble breathing, chest pain, stroke signs, unconsciousness, severe bleeding, seizure, poisoning/overdose, or imminent self-harm), tell them to call 112 in India or their local emergency number immediately. Be direct and do not continue routine questions.
 
@@ -362,7 +400,7 @@ def basic_reply(session: dict[str, Any], message: str, first_message: bool) -> d
 
 @app.post("/api/turn")
 async def turn(body: TurnBody):
-    session = SESSIONS.get(body.session_id)
+    session = get_or_restore_session(body.session_id, body.state)
     if not session:
         raise HTTPException(404, "This conversation has expired. Please start a new one.")
     message = body.message.strip()
@@ -408,8 +446,8 @@ async def turn(body: TurnBody):
             elif status_code == 503:
                 reply = "The health information service is temporarily busy, so I haven’t assessed your symptoms yet. I’ve kept what you shared. Please try again shortly, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
             else:
-                reply = "I’m having trouble getting a response, so I haven’t assessed your symptoms yet. I’ve kept what you shared—please try again, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
-            result = basic_reply(session, message, first_message)
+                reply = "I’m having trouble getting an AI response right now, so I haven’t assessed your symptoms yet. I’ve kept what you shared—please try again, or contact a healthcare professional if you need help sooner. Call 112 in India for an emergency."
+            result = {"reply": reply, "profile": session["profile"], "assessment_complete": False}
     else:
         result = basic_reply(session, message, first_message)
 
@@ -428,12 +466,13 @@ async def turn(body: TurnBody):
         "reply": result["reply"], "profile": session["profile"],
         "assessment_complete": session["done"], "emergency": bool(result.get("emergency")),
         "language": session["language"],
+        "state": session,
     }
 
 
 @app.post("/api/stop")
 def stop_conversation(body: StopBody):
-    session = SESSIONS.get(body.session_id)
+    session = get_or_restore_session(body.session_id, body.state)
     if not session:
         raise HTTPException(404, "This conversation has expired. Please start a new one.")
     localized = {
@@ -447,16 +486,21 @@ def stop_conversation(body: StopBody):
     session["management"] = str(session["management"] or "Discuss the reported symptoms and appropriate next steps with a qualified healthcare professional.")
     session["recommendation"] = str(session["recommendation"] or "Seek a clinician consultation; seek urgent care if symptoms worsen.")
     session["history"].append({"role": "assistant", "text": localized})
-    return {"reply": localized, "assessment_complete": True, "profile": session["profile"], "language": session["language"]}
+    return {"reply": localized, "assessment_complete": True, "profile": session["profile"], "language": session["language"], "state": session}
 
 
 @app.post("/api/report")
 def report(body: ReportBody):
-    session = SESSIONS.get(body.session_id)
+    session = get_or_restore_session(body.session_id, body.state)
     if not session:
         raise HTTPException(404, "This conversation has expired. Please start a new one.")
-    if not session["done"]:
-        raise HTTPException(409, "Finish the conversation before downloading a summary.")
+
+    patient_notes = [
+        m["text"] for m in session.get("history", [])
+        if m.get("role") == "user" and m.get("text")
+    ]
+    if not session["done"] and not patient_notes and not any(session["profile"].values()):
+        raise HTTPException(409, "Share at least one symptom before downloading a summary.")
 
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle(name="Section", parent=styles["Heading2"], textColor=colors.HexColor("#167c74"), spaceBefore=12, spaceAfter=6))
@@ -475,9 +519,14 @@ def report(body: ReportBody):
             Paragraph("Optional photo observation (not a weakness measurement)", styles["Section"]),
             Paragraph(safe_para(session["face_observation"]), styles["ReportBody"]),
         ])
+    fallback_summary = (
+        "Summary prepared from the details shared so far: " + " | ".join(patient_notes[-5:])
+        if not session.get("assessment") and patient_notes
+        else "No assessment was provided."
+    )
     story.extend([
         Paragraph("Possible conditions (unconfirmed)", styles["Section"]),
-        Paragraph(safe_para(session["assessment"] or "No assessment was provided."), styles["ReportBody"]),
+        Paragraph(safe_para(session["assessment"] or fallback_summary), styles["ReportBody"]),
         Paragraph("General management and next steps", styles["Section"]),
         Paragraph(safe_para(session.get("management") or "Discuss appropriate care and next steps with a qualified healthcare professional."), styles["ReportBody"]),
         Paragraph("Consultation recommendation", styles["Section"]),

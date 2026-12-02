@@ -8,6 +8,7 @@ const interviewStage = $('#interview-stage');
 const cameraVideo = $('#camera-video');
 const supportedLanguages = new Set(['en-IN', 'hi-IN', 'ta-IN', 'te-IN', 'bn-IN', 'mr-IN', 'kn-IN', 'ml-IN', 'gu-IN', 'pa-IN', 'ur-IN']);
 let sessionId = null;
+let sessionState = null;
 let recognition = null;
 let listening = false;
 let sending = false;
@@ -49,9 +50,10 @@ function currentLanguage(text = '') {
 }
 function networkMessage(error, duringStart = false) {
   if (error instanceof TypeError || error.message === 'Failed to fetch') {
+    const origin = window.location.origin;
     return duringStart
-      ? 'Can’t reach Patient Care. Open http://127.0.0.1:8000 and make sure the server is running.'
-      : 'Connection to Patient Care was lost. Check that http://127.0.0.1:8000 is open, then try again.';
+      ? `Can’t reach Patient Care at ${origin}. Please check your connection and try again.`
+      : 'Connection to Patient Care was lost. Please check your connection and try again.';
   }
   return error.message;
 }
@@ -208,6 +210,7 @@ async function startConversation(observation = '') {
     if (!response.ok) throw new Error('Could not start a conversation. Please refresh and try again.');
     const data = await response.json();
     sessionId = data.session_id;
+    sessionState = data.state || null;
     faceStage.hidden = true;
     interviewStage.hidden = false;
     setFlowStep('symptoms');
@@ -286,6 +289,7 @@ $('#reset').addEventListener('click', () => {
   voiceModeActive = false;
   window.speechSynthesis?.cancel();
   sessionId = null;
+  sessionState = null;
   messages.innerHTML = '<div class="empty-state" id="empty"><div class="wave-icon">〰</div><h2>Let’s start with you</h2><p>Tap the microphone to share what’s bothering you, or type below.</p></div>';
   interviewStage.hidden = true;
   faceStage.hidden = false;
@@ -302,10 +306,11 @@ $('#stop-conversation').addEventListener('click', async () => {
     const response = await fetch('/api/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ session_id: sessionId, state: sessionState }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || 'The conversation could not be stopped.');
+    if (data.state) sessionState = data.state;
     addMessage(data.reply, 'assistant');
     $('#download').disabled = false;
     setFlowStep('report');
@@ -339,14 +344,16 @@ async function send(text = input.value) {
     const response = await fetch('/api/turn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId, message, language }),
+      body: JSON.stringify({ session_id: sessionId, message, language, state: sessionState }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || 'I couldn’t send that. Please try again.');
+    if (data.state) sessionState = data.state;
     addMessage(data.reply, 'assistant');
+    $('#download').disabled = false;
     const replyLanguage = data.language || language;
     speak(data.reply, replyLanguage);
-    if (data.assessment_complete) { $('#download').disabled = false; setFlowStep('report'); }
+    if (data.assessment_complete) { setFlowStep('report'); }
   } catch (error) {
     const messageText = networkMessage(error);
     addMessage(messageText, 'assistant');
@@ -399,7 +406,7 @@ $('#download').addEventListener('click', async () => {
     const response = await fetch('/api/report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ session_id: sessionId, state: sessionState }),
     });
     if (!response.ok) {
       const data = await response.json();
