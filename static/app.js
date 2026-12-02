@@ -102,14 +102,6 @@ function addOtcCards(options) {
     messages.scrollTop = messages.scrollHeight;
   }
 }
-  $('#empty')?.remove();
-  const message = document.createElement('div');
-  message.className = `message ${role}`;
-  message.textContent = text;
-  messages.append(message);
-  messages.scrollTop = messages.scrollHeight;
-  return message;
-}
 
 const femaleVoiceName = /\b(female|woman|samantha|victoria|karen|susan|zira|hazel|heera|veena|lekha|tessa|moira|ava|aria|jenny|joanna|kendra|kimberly|salli|ivy|raveena|sarah|lisa|allison|catherine)\b/i;
 function chooseVoice(language) {
