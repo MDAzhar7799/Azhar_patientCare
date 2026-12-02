@@ -67,6 +67,49 @@ function addMessage(text, role) {
   messages.scrollTop = messages.scrollHeight;
   return message;
 }
+function addOtcCards(options) {
+  if (!Array.isArray(options) || !options.length) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'otc-cards';
+  options.slice(0, 2).forEach((item) => {
+    if (!item || !item.name) return;
+    const query = encodeURIComponent(item.search_query || item.name);
+    const card = document.createElement('div');
+    card.className = 'otc-card';
+    card.innerHTML = `
+      <img src="/static/tablet-3d.jpg" alt="${item.name}" class="otc-img">
+      <div class="otc-info">
+        <div class="otc-badge">OTC Reference · Confirm with doctor/pharmacist</div>
+        <h4></h4>
+        <p class="otc-purpose"></p>
+        <p class="otc-cost"></p>
+        <p class="otc-tip"></p>
+        <div class="otc-links">
+          <a href="https://www.1mg.com/search/all?name=${query}" target="_blank" rel="noopener">1mg</a>
+          <a href="https://pharmeasy.in/search/all?name=${query}" target="_blank" rel="noopener">PharmEasy</a>
+          <a href="https://www.apollopharmacy.in/search-medicines/${query}" target="_blank" rel="noopener">Apollo 24|7</a>
+          <a href="https://janaushadhi.gov.in/" target="_blank" rel="noopener">Jan Aushadhi (Low Cost)</a>
+        </div>
+      </div>`;
+    card.querySelector('h4').textContent = item.name;
+    card.querySelector('.otc-purpose').textContent = item.purpose || '';
+    card.querySelector('.otc-cost').textContent = item.approx_cost ? `Est. Cost: ${item.approx_cost}` : '';
+    card.querySelector('.otc-tip').textContent = item.low_cost_tip || '';
+    wrap.append(card);
+  });
+  if (wrap.children.length) {
+    messages.append(wrap);
+    messages.scrollTop = messages.scrollHeight;
+  }
+}
+  $('#empty')?.remove();
+  const message = document.createElement('div');
+  message.className = `message ${role}`;
+  message.textContent = text;
+  messages.append(message);
+  messages.scrollTop = messages.scrollHeight;
+  return message;
+}
 
 const femaleVoiceName = /\b(female|woman|samantha|victoria|karen|susan|zira|hazel|heera|veena|lekha|tessa|moira|ava|aria|jenny|joanna|kendra|kimberly|salli|ivy|raveena|sarah|lisa|allison|catherine)\b/i;
 function chooseVoice(language) {
@@ -106,12 +149,20 @@ function speak(text, language = currentLanguage()) {
   currentSpeech.lang = language;
   const voice = chooseVoice(language);
   if (voice) currentSpeech.voice = voice;
-  currentSpeech.onstart = () => setVoiceState('speaking', 'Patient Care is speaking…');
+  currentSpeech.onstart = () => {
+    setVoiceState('speaking', 'Patient Care is speaking…');
+    const skipBtn = $('#skip-speech');
+    if (skipBtn) skipBtn.hidden = false;
+  };
   currentSpeech.onend = () => {
+    const skipBtn = $('#skip-speech');
+    if (skipBtn) skipBtn.hidden = true;
     if (voiceModeActive) window.setTimeout(startVoiceListening, 250);
     else setVoiceState('idle', 'Tap the microphone to start voice mode');
   };
   currentSpeech.onerror = () => {
+    const skipBtn = $('#skip-speech');
+    if (skipBtn) skipBtn.hidden = true;
     if (voiceModeActive) stopVoiceMode('Voice playback failed. You can continue by typing.');
   };
   window.speechSynthesis.speak(currentSpeech);
@@ -125,10 +176,23 @@ function stopVoiceMode(message = 'Voice mode paused') {
   voiceModeActive = false;
   if (listening) recognition?.stop();
   window.speechSynthesis?.cancel();
+  const skipBtn = $('#skip-speech');
+  if (skipBtn) skipBtn.hidden = true;
   $('#mic').classList.remove('listening', 'voice-active');
   $('#mic-label').textContent = recognition ? 'Start voice mode' : 'Voice not supported';
   setVoiceState('idle', message);
 }
+$('#skip-speech')?.addEventListener('click', () => {
+  window.speechSynthesis?.cancel();
+  const skipBtn = $('#skip-speech');
+  if (skipBtn) skipBtn.hidden = true;
+  if (voiceModeActive) {
+    startVoiceListening();
+  } else {
+    setVoiceState('idle', 'Speech skipped — ask your next question');
+    input.focus();
+  }
+});
 function startVoiceListening() {
   if (!voiceModeActive || !recognition || sending || window.speechSynthesis?.speaking) return;
   recognition.lang = currentLanguage();
@@ -354,6 +418,7 @@ $('#stop-conversation').addEventListener('click', async () => {
     if (!response.ok) throw new Error(data.detail || 'The conversation could not be stopped.');
     if (data.state) sessionState = data.state;
     addMessage(data.reply, 'assistant');
+    addOtcCards(data.otc_options);
     setDownloadEnabled(true);
     setFlowStep('report');
     setVoiceState('idle', 'Conversation stopped');
@@ -393,6 +458,7 @@ async function send(text = input.value) {
     if (!response.ok) throw new Error(data.detail || 'I couldn’t send that. Please try again.');
     if (data.state) sessionState = data.state;
     addMessage(data.reply, 'assistant');
+    addOtcCards(data.otc_options);
     setDownloadEnabled(true);
     const replyLanguage = data.language || language;
     speak(data.reply, replyLanguage);

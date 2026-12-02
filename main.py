@@ -273,7 +273,13 @@ Never present a possibility as a diagnosis, prescribe medication or dosage, prom
 
 If the patient reports a current emergency warning sign (for example severe trouble breathing, chest pain, stroke signs, unconsciousness, severe bleeding, seizure, poisoning/overdose, or imminent self-harm), set emergency:true and assessment_complete:true, tell them clearly in reply to call 112 in India or go to the nearest emergency room immediately, and also populate assessment, management, and recommendation with clear emergency guidance in their language.
 
-Return ONLY valid JSON with these keys: {"reply":"patient-facing response", "profile":{"age":"...","symptoms":"...","duration":"...","severity":"...","history":"...","medications":"...","allergies":"..."}, "assessment":"possible explanations and why they may fit, or empty", "management":"general management guidance and practical next steps, or empty", "recommendation":"emergency/urgent/routine recommendation or empty", "assessment_complete":true/false, "emergency":true/false}. Profile values are cumulative, preserve useful detail, and use empty strings for unknown fields. Escape JSON strings correctly.'''
+If the patient asks for tablet names, medicine names, cost, or where to buy low-cost medicine online, and it is NOT an emergency:
+- Do NOT write a prescription or give personalized medical dosages.
+- You MAY provide safe, commonly used Over-The-Counter (OTC) informational references in India (for example: Paracetamol / Crocin / Dolo for mild fever or pain, Cetirizine / Cetzine for mild allergy/cold, Oral Rehydration Salts (ORS) for dehydration, or an antacid like Gelusil/Digene for mild acidity) ONLY when appropriate for mild symptoms, and always remind them to confirm with a doctor or pharmacist (especially for children, pregnancy, allergies, or liver/kidney conditions) and follow the package label.
+- For prescription-only medicines (such as antibiotics, steroids, or chronic disease drugs), clearly state that a doctor's prescription is required.
+- Populate the optional JSON array "otc_options" (up to 2 items, or empty [] if not applicable/emergency) with: [{"name":"Generic name (e.g. Paracetamol 500mg / Dolo)","purpose":"what symptom it is commonly used for","approx_cost":"approx price in INR (e.g. ₹15–₹35 per strip; Jan Aushadhi ~₹5–₹10)","low_cost_tip":"e.g. Ask for generic Paracetamol at Jan Aushadhi Kendra or compare on 1mg / PharmEasy / Apollo 24|7","search_query":"Paracetamol 500mg tablet"}].
+
+Return ONLY valid JSON with these keys: {"reply":"patient-facing response", "profile":{"age":"...","symptoms":"...","duration":"...","severity":"...","history":"...","medications":"...","allergies":"..."}, "assessment":"possible explanations and why they may fit, or empty", "management":"general management guidance and practical next steps, or empty", "recommendation":"emergency/urgent/routine recommendation or empty", "otc_options":[{"name":"...","purpose":"...","approx_cost":"...","low_cost_tip":"...","search_query":"..."}], "assessment_complete":true/false, "emergency":true/false}. Profile values are cumulative, preserve useful detail, and use empty strings for unknown fields. Escape JSON strings correctly.'''
 
 
 async def gemini_reply(history: list[dict[str, str]], user_text: str, session_profile: dict[str, str], language: str, face_observation: str = "") -> dict[str, Any]:
@@ -523,6 +529,7 @@ async def turn(body: TurnBody):
     return {
         "reply": result["reply"], "profile": session["profile"],
         "assessment_complete": session["done"], "emergency": bool(result.get("emergency")),
+        "otc_options": result.get("otc_options") if isinstance(result.get("otc_options"), list) else [],
         "language": session["language"],
         "state": session,
     }
