@@ -9,18 +9,13 @@ import re
 import uuid
 from datetime import datetime
 from typing import Any
-from xml.sax.saxutils import escape
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from fpdf import FPDF
 from pydantic import BaseModel, Field
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import inch
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
 load_dotenv()
 logger = logging.getLogger("patient-care")
@@ -267,9 +262,16 @@ SYSTEM = '''You are Patient Care, a friendly and careful health-information assi
 
 Learn what is relevant about the patient's specific problem (location, onset/duration, triggers, associated symptoms, severity/impact) as well as age, medical history, medications, and allergies when relevant. Focus first on clarifying the main concern and any safety signals. Answer simple questions briefly when asked, then gently return to the interview if appropriate. If the patient asks to stop or wants an assessment, do not force missing details; clearly mention what is unknown.
 
-Once you have enough context (typically after 3 to 5 focused exchanges, or sooner if the patient gave rich detail or asks for an assessment), set assessment_complete to true, provide at most three POSSIBLE, UNCONFIRMED explanations in assessment, explain what reported details could fit each, say whether it may be serious, and recommend emergency, urgent, or routine consultation. Also give general, non-prescriptive management guidance and sensible next steps in the management field. This is informational guidance, not a disease-specific treatment plan. Never present a possibility as a diagnosis, prescribe medication or dosage, promise a cure, or say that a symptom is definitely harmless. If the information is too limited, say so and recommend a clinician rather than guessing; management should then focus on getting evaluated, not speculating about treatment. For emergencies, direct the patient to emergency services immediately.
+Once you have enough context (typically after 3 to 5 focused exchanges, or sooner if the patient gave rich detail or asks for an assessment), set assessment_complete to true and fill ALL summary fields in the SAME language as the patient's selected conversation language (never leave single-word English values like "routine"):
+- assessment: List up to three POSSIBLE, UNCONFIRMED issues/conditions and briefly explain which of the patient's reported symptoms fit each.
+- management: Give practical, safe general care steps and warning signs to watch for (never prescribe medication or dosage).
+- recommendation: Give a clear, actionable consultation recommendation (not a single word):
+  * For EMERGENCY signs: State EMERGENCY clearly, instruct them to call 112 in India (or local emergency number) / go to the nearest Emergency Room immediately, not drive themselves, and keep someone nearby.
+  * For URGENT signs: Recommend seeing a doctor or clinic today / within 24 hours, and state which worsening signs require calling 112.
+  * For ROUTINE signs: Recommend booking a routine doctor visit in the next few days, what to monitor, and when to seek urgent care sooner.
+Never present a possibility as a diagnosis, prescribe medication or dosage, promise a cure, or say that a symptom is definitely harmless. If the information is too limited, say so and recommend a clinician rather than guessing.
 
-If the patient reports a current emergency warning sign (for example severe trouble breathing, chest pain, stroke signs, unconsciousness, severe bleeding, seizure, poisoning/overdose, or imminent self-harm), tell them to call 112 in India or their local emergency number immediately. Be direct and do not continue routine questions.
+If the patient reports a current emergency warning sign (for example severe trouble breathing, chest pain, stroke signs, unconsciousness, severe bleeding, seizure, poisoning/overdose, or imminent self-harm), set emergency:true and assessment_complete:true, tell them clearly in reply to call 112 in India or go to the nearest emergency room immediately, and also populate assessment, management, and recommendation with clear emergency guidance in their language.
 
 Return ONLY valid JSON with these keys: {"reply":"patient-facing response", "profile":{"age":"...","symptoms":"...","duration":"...","severity":"...","history":"...","medications":"...","allergies":"..."}, "assessment":"possible explanations and why they may fit, or empty", "management":"general management guidance and practical next steps, or empty", "recommendation":"emergency/urgent/routine recommendation or empty", "assessment_complete":true/false, "emergency":true/false}. Profile values are cumulative, preserve useful detail, and use empty strings for unknown fields. Escape JSON strings correctly.'''
 
@@ -481,9 +483,13 @@ async def turn(body: TurnBody):
             "pa-IN": "ਇਹ ਐਮਰਜੈਂਸੀ ਹੋ ਸਕਦੀ ਹੈ। ਭਾਰਤ ਵਿੱਚ ਹੁਣੇ 112 ਜਾਂ ਆਪਣੇ ਸਥਾਨਕ ਐਮਰਜੈਂਸੀ ਨੰਬਰ ਤੇ ਕਾਲ ਕਰੋ। ਇਸ ਚੈਟ ਦੀ ਉਡੀਕ ਨਾ ਕਰੋ। ਹੋ ਸਕੇ ਤਾਂ ਨੇੜੇ ਕਿਸੇ ਨੂੰ ਆਪਣੇ ਨਾਲ ਰਹਿਣ ਲਈ ਕਹੋ।",
             "ur-IN": "یہ ہنگامی حالت ہو سکتی ہے۔ بھارت میں ابھی 112 یا اپنے مقامی ہنگامی نمبر پر کال کریں۔ اس چیٹ کا انتظار نہ کریں۔ اگر ممکن ہو تو کسی قریبی شخص سے اپنے ساتھ رہنے کو کہیں۔",
         }.get(session["language"], english_emergency)
+        emergency_rec = {
+            "hi-IN": "आपातकालीन स्थिति: तुरंत 112 पर कॉल करें या नजदीकी इमरजेंसी अस्पताल जाएं। खुद गाड़ी न चलाएं और किसी को अपने पास रहने को कहें।",
+            "mr-IN": "तातडीची परिस्थिती: आत्ताच 112 वर कॉल करा किंवा जवळच्या इमर्जन्सी रुग्णालयात जा. स्वतः वाहन चालवू नका.",
+        }.get(session["language"], "EMERGENCY: Call 112 in India or go to the nearest emergency room immediately. Do not drive yourself and ask someone nearby to stay with you.")
         result = {"reply": reply, "profile": session["profile"], "assessment": reply,
                   "management": reply,
-                  "recommendation": "Call 112 in India or your local emergency number now.",
+                  "recommendation": emergency_rec,
                   "assessment_complete": True, "emergency": True}
     elif gemini_configured():
         try:
@@ -534,11 +540,90 @@ def stop_conversation(body: StopBody):
         "te-IN": "చర్చను ఆపేసాం. మీరు పంచుకున్న సమాచార సారాంశం PDFలో డౌన్లోడ్ చేయడానికి అందుబాటులో ఉంది. వెంటనే సహాయం కావాలంటే 112కు కాల్ చేయండి.",
     }.get(session["language"], "The conversation has been stopped. A summary of what you shared is ready to download. Call 112 in India now if you need urgent help.")
     session["done"] = True
+    default_mgmt = {
+        "hi-IN": "बताए गए लक्षणों और अगले कदमों के बारे में किसी योग्य डॉक्टर या स्वास्थ्य विशेषज्ञ से सलाह लें।",
+        "mr-IN": "सांगितलेल्या लक्षणांबद्दल आणि पुढील उपायांबद्दल योग्य डॉक्टरांचा सल्ला घ्या.",
+    }.get(session["language"], "Discuss the reported symptoms and appropriate next steps with a qualified healthcare professional.")
+    default_rec = {
+        "hi-IN": "डॉक्टर से परामर्श लें; यदि लक्षण बढ़ें या गंभीर लगें तो तुरंत चिकित्सा सहायता लें (आपात स्थिति में 112 पर कॉल करें)।",
+        "mr-IN": "डॉक्टरांचा सल्ला घ्या; लक्षणे वाढल्यास तातडीने वैद्यकीय मदत घ्या (आपत्कालीन स्थितीत 112 वर कॉल करा).",
+    }.get(session["language"], "Seek a clinician consultation; seek urgent care if symptoms worsen.")
     session["assessment"] = str(session["assessment"] or localized)
-    session["management"] = str(session["management"] or "Discuss the reported symptoms and appropriate next steps with a qualified healthcare professional.")
-    session["recommendation"] = str(session["recommendation"] or "Seek a clinician consultation; seek urgent care if symptoms worsen.")
+    session["management"] = str(session["management"] or default_mgmt)
+    session["recommendation"] = str(session["recommendation"] or default_rec)
     session["history"].append({"role": "assistant", "text": localized})
     return {"reply": localized, "assessment_complete": True, "profile": session["profile"], "language": session["language"], "state": session}
+
+
+REPORT_TEXTS = {
+    "en-IN": {
+        "title": "Patient Care · Symptom Summary",
+        "prepared": "Prepared",
+        "patient_info": "Patient information",
+        "not_provided": "Not provided",
+        "photo_heading": "Optional photo observation (not a diagnosis)",
+        "conditions_heading": "Possible issues / conditions (unconfirmed)",
+        "management_heading": "General management and next steps",
+        "recommendation_heading": "Consultation recommendation",
+        "disclaimer_heading": "Medical disclaimer",
+        "default_management": "Discuss appropriate care and next steps with a qualified healthcare professional.",
+        "default_recommendation": "Consult a qualified healthcare professional; seek urgent care if symptoms worsen (call 112 in India for emergencies).",
+        "summary_prefix": "Summary prepared from the details shared so far: ",
+        "no_assessment": "No assessment was provided.",
+        "disclaimer": "This AI-generated summary is for discussion with a qualified healthcare professional. Possible conditions are unconfirmed and are not a diagnosis. It does not replace medical evaluation. No medicine or dosage is prescribed. For severe or rapidly worsening symptoms, seek emergency care; in India call 112.",
+        "fields": FIELD_LABELS,
+    },
+    "hi-IN": {
+        "title": "Patient Care · लक्षण सारांश",
+        "prepared": "तैयार किया गया:",
+        "patient_info": "रोगी की जानकारी",
+        "not_provided": "जानकारी नहीं दी गई",
+        "photo_heading": "वैकल्पिक फ़ोटो अवलोकन (यह निदान नहीं है)",
+        "conditions_heading": "संभावित समस्याएँ / कारण (अपुष्ट)",
+        "management_heading": "सामान्य देखभाल और अगले कदम",
+        "recommendation_heading": "डॉक्टर से परामर्श की सलाह",
+        "disclaimer_heading": "चिकित्सा अस्वीकरण",
+        "default_management": "उचित देखभाल और अगले कदमों के लिए किसी योग्य डॉक्टर या स्वास्थ्य विशेषज्ञ से सलाह लें।",
+        "default_recommendation": "किसी योग्य डॉक्टर से परामर्श लें; लक्षण बढ़ें या गंभीर हों तो तुरंत आपातकालीन सहायता लें (भारत में 112 पर कॉल करें)।",
+        "summary_prefix": "अब तक साझा की गई जानकारी का सारांश: ",
+        "no_assessment": "अभी तक कोई मूल्यांकन उपलब्ध नहीं है।",
+        "disclaimer": "यह AI द्वारा तैयार सारांश केवल डॉक्टर या योग्य स्वास्थ्य विशेषज्ञ से चर्चा के लिए है। संभावित समस्याएँ अपुष्ट हैं और यह चिकित्सा निदान नहीं है। इसमें कोई दवा या खुराक नहीं बताई गई है। गंभीर या तेज़ी से बढ़ते लक्षणों के लिए तुरंत आपातकालीन सहायता लें; भारत में 112 पर कॉल करें।",
+        "fields": {
+            "age": "उम्र",
+            "symptoms": "बताए गए लक्षण",
+            "duration": "अवधि / शुरुआत",
+            "severity": "गंभीरता",
+            "history": "चिकित्सा इतिहास",
+            "medications": "दवाइयाँ / सप्लीमेंट",
+            "allergies": "एलर्जी",
+        },
+    },
+    "mr-IN": {
+        "title": "Patient Care · लक्षणांचा सारांश",
+        "prepared": "तयार केले:",
+        "patient_info": "रुग्णाची माहिती",
+        "not_provided": "माहिती दिलेली नाही",
+        "photo_heading": "पर्यायी फोटो निरीक्षण (हे निदान नाही)",
+        "conditions_heading": "संभाव्य समस्या / कारणे (अनिश्चित)",
+        "management_heading": "सामान्य काळजी आणि पुढील पावले",
+        "recommendation_heading": "डॉक्टरांच्या सल्ल्याची शिफारस",
+        "disclaimer_heading": "वैद्यकीय अस्वीकरण",
+        "default_management": "योग्य काळजी आणि पुढील उपायांसाठी पात्र डॉक्टरांचा सल्ला घ्या.",
+        "default_recommendation": "पात्र डॉक्टरांचा सल्ला घ्या; लक्षणे वाढल्यास तातडीने मदत घ्या (भारतात 112 वर कॉल करा).",
+        "summary_prefix": "आतापर्यंत दिलेल्या माहितीचा सारांश: ",
+        "no_assessment": "अद्याप मूल्यांकन उपलब्ध नाही.",
+        "disclaimer": "हा AI ने तयार केलेला सारांश केवळ डॉक्टरांशी चर्चा करण्यासाठी आहे. संभाव्य कारणे निश्चित निदान नाहीत. यात कोणतेही औषध किंवा डोस दिलेला नाही. गंभीर लक्षणांसाठी तातडीने 112 वर कॉल करा.",
+        "fields": {
+            "age": "वय",
+            "symptoms": "लक्षणे",
+            "duration": "कालावधी / सुरुवात",
+            "severity": "तीव्रता",
+            "history": "वैद्यकीय इतिहास",
+            "medications": "औषधे / सप्लिमेंट्स",
+            "allergies": "ॲलर्जी",
+        },
+    },
+}
 
 
 @app.post("/api/report")
@@ -554,43 +639,78 @@ def report(body: ReportBody):
     if not session["done"] and not patient_notes and not any(session["profile"].values()):
         raise HTTPException(409, "Share at least one symptom before downloading a summary.")
 
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="Section", parent=styles["Heading2"], textColor=colors.HexColor("#167c74"), spaceBefore=12, spaceAfter=6))
-    styles.add(ParagraphStyle(name="ReportBody", parent=styles["BodyText"], leading=15, spaceAfter=7))
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=.7 * inch, leftMargin=.7 * inch,
-                            topMargin=.65 * inch, bottomMargin=.65 * inch)
-    story = [Paragraph("Patient Care · Symptom Summary", styles["Title"]),
-             Paragraph(f"Prepared {datetime.now().strftime('%d %b %Y, %H:%M')}", styles["BodyText"]), Spacer(1, 12),
-             Paragraph("Patient information", styles["Section"])]
+    lang = session.get("language", "en-IN")
+    copy = REPORT_TEXTS.get(lang, REPORT_TEXTS["en-IN"])
+    fields_map = copy["fields"]
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    latin_font = os.path.join(base_dir, "static", "fonts", "NotoSans.ttf")
+    deva_font = os.path.join(base_dir, "static", "fonts", "NotoSansDevanagari.ttf")
+
+    pdf = FPDF(format="Letter")
+    pdf.set_margins(18, 16, 18)
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_page()
+    pdf.add_font("Noto", "", latin_font)
+    pdf.add_font("Noto", "B", latin_font)
+    pdf.add_font("NotoDeva", "", deva_font)
+    pdf.add_font("NotoDeva", "B", deva_font)
+    pdf.set_text_shaping(True)
+
+    primary = "NotoDeva" if lang in {"hi-IN", "mr-IN"} else "Noto"
+    fallback = ["Noto"] if primary == "NotoDeva" else ["NotoDeva"]
+    pdf.set_font(primary, "B", 18)
+    pdf.set_fallback_fonts(fallback)
+    pdf.set_text_color(23, 52, 49)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 9, copy["title"], align="C")
+
+    pdf.set_font(primary, "", 10)
+    pdf.set_text_color(100, 115, 112)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 6, f"{copy['prepared']} {datetime.now().strftime('%d %b %Y, %H:%M')}", align="C")
+    pdf.ln(5)
+
+    def add_section(heading: str, body_text: str = "") -> None:
+        pdf.ln(3)
+        pdf.set_font(primary, "B", 13)
+        pdf.set_text_color(22, 124, 116)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, 7, heading)
+        pdf.ln(1)
+        if body_text:
+            pdf.set_font(primary, "", 10.5)
+            pdf.set_text_color(35, 45, 45)
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 6, str(body_text))
+
+    add_section(copy["patient_info"])
+    pdf.set_font(primary, "", 10.5)
+    pdf.set_text_color(35, 45, 45)
     for key in PROFILE_FIELDS:
-        value = session["profile"].get(key) or "Not provided"
-        story.append(Paragraph(f"<b>{FIELD_LABELS[key]}:</b> {safe_para(value)}", styles["ReportBody"]))
+        value = session["profile"].get(key) or copy["not_provided"]
+        label = fields_map.get(key, FIELD_LABELS[key])
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, 6, f"{label}: {value}")
+        pdf.ln(1)
+
     if session.get("face_observation"):
-        story.extend([
-            Paragraph("Optional photo observation (not a weakness measurement)", styles["Section"]),
-            Paragraph(safe_para(session["face_observation"]), styles["ReportBody"]),
-        ])
+        add_section(copy["photo_heading"], session["face_observation"])
+
     fallback_summary = (
-        "Summary prepared from the details shared so far: " + " | ".join(patient_notes[-5:])
+        copy["summary_prefix"] + " | ".join(patient_notes[-5:])
         if not session.get("assessment") and patient_notes
-        else "No assessment was provided."
+        else copy["no_assessment"]
     )
-    story.extend([
-        Paragraph("Possible conditions (unconfirmed)", styles["Section"]),
-        Paragraph(safe_para(session["assessment"] or fallback_summary), styles["ReportBody"]),
-        Paragraph("General management and next steps", styles["Section"]),
-        Paragraph(safe_para(session.get("management") or "Discuss appropriate care and next steps with a qualified healthcare professional."), styles["ReportBody"]),
-        Paragraph("Consultation recommendation", styles["Section"]),
-        Paragraph(safe_para(session["recommendation"] or "Consult a qualified healthcare professional."), styles["ReportBody"]),
-        Paragraph("Medical disclaimer", styles["Section"]),
-        Paragraph("This AI-generated summary is for discussion with a qualified healthcare professional. Possible conditions are unconfirmed and are not a diagnosis. It does not replace medical evaluation. No medicine or dosage is prescribed. For severe or rapidly worsening symptoms, seek emergency care; in India call 112.", styles["ReportBody"]),
-    ])
-    doc.build(story)
+    add_section(copy["conditions_heading"], session.get("assessment") or fallback_summary)
+    add_section(copy["management_heading"], session.get("management") or copy["default_management"])
+    add_section(copy["recommendation_heading"], session.get("recommendation") or copy["default_recommendation"])
+    add_section(copy["disclaimer_heading"], copy["disclaimer"])
+
+    buffer = io.BytesIO(bytes(pdf.output()))
     buffer.seek(0)
-    return StreamingResponse(buffer, media_type="application/pdf",
-                             headers={"Content-Disposition": "attachment; filename=patient-care-symptom-report.pdf"})
-
-
-def safe_para(value: Any) -> str:
-    return escape(str(value)).replace("\n", "<br/>")
+    return StreamingResponse(
+        buffer,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=patient-care-symptom-report.pdf"},
+    )
