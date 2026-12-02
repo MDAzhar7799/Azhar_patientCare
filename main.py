@@ -157,18 +157,55 @@ GREETINGS = {
 
 
 @app.post("/api/start")
-def start(body: StartBody):
+async def start(body: StartBody):
     sid = str(uuid.uuid4())
+    obs = body.face_observation.strip()
     greeting = GREETINGS[body.language]
+    if obs and gemini_configured():
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(
+                api_key=os.getenv("GEMINI_API_KEY"),
+                http_options=types.HttpOptions(timeout=10000, retry_options=types.HttpRetryOptions(attempts=1)),
+            ).aio
+            lang_name = LANGUAGE_NAMES.get(body.language, "English")
+            prompt = (
+                f"You are Patient Care, a friendly health-information assistant. The patient just shared a photo with this visual observation:\n\"{obs}\"\n\n"
+                f"Write a short, warm 1-2 sentence opening message in {lang_name} (native script) that briefly acknowledges what was seen in the photo "
+                "and asks ONE specific, helpful first follow-up question about their symptom (such as when it started, whether it hurts/itches, or how they feel). "
+                "Do not diagnose or prescribe."
+            )
+            try:
+                for model_name in [MODEL, *(m for m in FALLBACK_MODELS if m != MODEL)]:
+                    try:
+                        resp = await asyncio.wait_for(
+                            client.models.generate_content(model=model_name, contents=prompt),
+                            timeout=10,
+                        )
+                        if resp.text and resp.text.strip():
+                            greeting = resp.text.strip()
+                        break
+                    except Exception:
+                        continue
+            finally:
+                await client.aclose()
+        except Exception as exc:
+            logger.warning("Photo-guided start fallback (%s)", type(exc).__name__)
     SESSIONS[sid] = {
         "history": [{"role": "assistant", "text": greeting}],
         "profile": {}, "pending": None, "assessment": "", "management": "", "recommendation": "", "done": False,
-        "language": body.language, "face_observation": body.face_observation.strip(),
+        "language": body.language, "face_observation": obs,
     }
     return {"session_id": sid, "reply": greeting, "language": body.language, "state": SESSIONS[sid]}
 
 
-FACE_CHECK_PROMPT = """You are a cautious visual information assistant, not a doctor. Inspect this single face photo only for a clearly visible difference in facial appearance. You cannot measure muscle strength, diagnose stroke, or determine whether a person is weak from a photo. Image angle, lighting, expression, and longstanding facial differences can mislead. Do not give a weakness score and do not say a normal-looking photo rules out stroke. In a few short sentences, say either that the photo is unclear / no reliable observation can be made, or neutrally describe only an obvious visible asymmetry. If obvious one-sided drooping is visible, say a photo cannot show when it began; if it is new or sudden, the person should call 112 in India or the local emergency number now. Also state that sudden face/arm weakness or speech trouble requires emergency care even if the photo looks normal. Reply naturally in {language}, using its native script. Do not replace the language with question marks or romanized text. Do not ask for another photo."""
+FACE_CHECK_PROMPT = """You are a cautious visual health-information assistant, not a doctor. Inspect this uploaded or camera photo (it may show a person's face, skin, eye, swelling, rash, or another visible symptom).
+1. Neutrally describe only what is clearly visible (color, swelling, rash, redness, or facial asymmetry), or state if the image is unclear.
+2. Mention 1-2 general things a clinician might consider (never diagnose, never prescribe, never claim a normal-looking photo rules out an emergency).
+3. End with ONE clear, simple suggested question the patient can answer next (for example: when it started, whether it itches or hurts, or if there are other symptoms).
+4. If obvious sudden facial drooping is visible, remind them to call 112 in India or local emergency services immediately if it is new or sudden.
+Keep the response concise (3-4 short sentences). Reply naturally in {language}, using its native script. Do not replace the language with question marks or romanized text."""
 
 
 @app.post("/api/face-check")
@@ -196,14 +233,25 @@ async def face_check(body: FaceCheckBody):
     ).aio
     prompt = FACE_CHECK_PROMPT.format(language=LANGUAGE_NAMES.get(body.language, "English"))
     try:
-        response = await asyncio.wait_for(
-            client.models.generate_content(
-                model=MODEL,
-                contents=[types.Part.from_bytes(data=image_bytes, mime_type=mime_type), prompt],
-                config={"thinking_config": {"thinking_budget": 512}} if MODEL.startswith("gemini-2.5") else None,
-            ),
-            timeout=15,
-        )
+        response = None
+        last_exc: Exception | None = None
+        for model_name in [MODEL, *(m for m in FALLBACK_MODELS if m != MODEL)]:
+            try:
+                response = await asyncio.wait_for(
+                    client.models.generate_content(
+                        model=model_name,
+                        contents=[types.Part.from_bytes(data=image_bytes, mime_type=mime_type), prompt],
+                        config={"thinking_config": {"thinking_budget": 512}} if model_name.startswith("gemini-2.5") else None,
+                    ),
+                    timeout=15,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Photo check failed on %s (%s; code=%s)", model_name, type(exc).__name__, getattr(exc, "code", None))
+                continue
+        if response is None and last_exc is not None:
+            raise last_exc
     except asyncio.TimeoutError:
         raise HTTPException(504, "The visual check timed out. You can skip it and continue to symptom questions.")
     except Exception as exc:

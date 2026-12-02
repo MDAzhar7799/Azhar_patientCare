@@ -3,12 +3,30 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f8f7fb"><title>Patient Care — Symptom Assistant</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
 </head>
 <body>
-  <header class="topbar"><a class="brand" href="/"><span class="brandmark">✚</span><span>Patient Care</span></a><span class="privacy"><i></i> Patient check-in</span></header>
+  <header class="topbar"><a class="brand" href="/"><span class="brandmark">✚</span><span>Patient Care</span></a><span class="privacy"><i></i> AI Health Check-In</span></header>
   <main class="layout">
-    <section class="welcome"><div class="eyebrow">A CALMER WAY TO CHECK IN</div><h1>Your health,<br>one step at a <em>time.</em></h1><p>Begin with a camera photo, then tell Patient Care what you’re experiencing. You’ll get a clear summary to share with a healthcare professional.</p><div class="notice"><span>ⓘ</span><p><b>For information, not diagnosis.</b><br>A face photo cannot measure overall weakness or rule out a stroke.</p></div><div class="emergency-note"><b>Sudden face or arm weakness, facial drooping, or trouble speaking?</b><br>Call <strong>112</strong> in India now. Don’t wait for a photo check.</div><section class="preferences-panel" aria-label="Conversation settings"><div class="preferences-title"><span class="preferences-icon">⚙</span><div><b>Conversation settings</b><small>Choose how Patient Care speaks</small></div></div>
+    <section class="welcome">
+      <div class="hero-top">
+        <div class="hero-copy">
+          <div class="eyebrow">A CALMER WAY TO CHECK IN</div>
+          <h1>Your health,<br>one step at a <em>time.</em></h1>
+          <p>Upload a symptom photo or use your camera, tell Patient Care what you feel in your own language, and download a clear PDF summary for your doctor.</p>
+        </div>
+        <div class="hero-3d-wrap">
+          <img src="/static/hero-3d.jpg" alt="3D Patient Care medical assistant illustration" class="hero-3d-img">
+        </div>
+      </div>
+      <div class="quick-guide" aria-label="How to use Patient Care">
+        <div class="guide-pill"><span>1</span> Upload or take a photo (optional)</div>
+        <div class="guide-pill"><span>2</span> Speak, type, or tap a symptom</div>
+        <div class="guide-pill"><span>3</span> Download PDF summary</div>
+      </div>
+      <div class="notice"><span>ⓘ</span><p><b>For information, not diagnosis.</b><br>A photo check cannot measure muscle strength or replace a doctor’s exam.</p></div>
+      <div class="emergency-note"><b>Sudden face or arm weakness, facial drooping, chest pain, or trouble breathing?</b><br>Call <strong>112</strong> in India now. Don’t wait for a photo check.</div>
+      <section class="preferences-panel" aria-label="Conversation settings"><div class="preferences-title"><span class="preferences-icon">⚙</span><div><b>Conversation settings</b><small>Choose how Patient Care speaks</small></div></div>
       <div class="voice-settings">
         <label class="setting language-setting"><span class="setting-title">◉ &nbsp;Language</span><select id="language" aria-label="Conversation language">
           <option value="en-IN">English</option><option value="hi-IN">हिन्दी</option><option value="ta-IN">தமிழ்</option><option value="te-IN">తెలుగు</option><option value="bn-IN">বাংলা</option><option value="mr-IN">मराठी</option><option value="kn-IN">ಕನ್ನಡ</option><option value="ml-IN">മലയാളം</option><option value="gu-IN">ગુજરાતી</option><option value="pa-IN">ਪੰਜਾਬੀ</option><option value="ur-IN">اردو</option>
@@ -27,22 +45,30 @@
       </div>
 
       <section id="face-stage" class="face-stage">
-        <div class="stage-kicker">STEP 1 OF 3 · BEGIN WITH A PHOTO</div><h2>Start with a face photo</h2>
-        <p class="stage-intro">Take a front-facing photo with a natural smile to begin. Patient Care can only comment on a clearly visible difference in facial appearance—it cannot measure muscle weakness or diagnose a stroke.</p>
-        <div class="camera-safety"><b>Please don’t use the camera if symptoms are sudden.</b> New facial drooping, arm weakness, or speech trouble can be an emergency even if a photo looks normal. Call 112 in India now.</div>
+        <div class="stage-kicker">STEP 1 OF 3 · OPTIONAL PHOTO CHECK</div><h2>Share a symptom or face photo</h2>
+        <p class="stage-intro">Take a camera photo or upload an image from your phone/computer (such as a skin rash, swelling, redness, or your face). Patient Care will describe what’s visible and ask helpful follow-up questions.</p>
+        <div class="camera-safety"><b>Please don’t wait for a photo check if symptoms are sudden or severe.</b> New facial drooping, arm weakness, chest pain, or trouble breathing is an emergency — call 112 in India now.</div>
         <div class="camera-workspace">
-          <div id="camera-placeholder" class="camera-placeholder"><div class="camera-glyph">◎</div><b>Your camera preview will appear here</b><span>Face the camera in good light and smile naturally.</span></div>
+          <div id="camera-placeholder" class="camera-placeholder"><div class="camera-glyph">◎</div><b>Camera preview or uploaded photo</b><span>Use your camera or upload an image of your symptom in good light.</span></div>
           <div id="camera-live" class="camera-live" hidden><video id="camera-video" autoplay playsinline muted></video><button id="capture-photo" class="primary-button">Capture photo</button></div>
         </div>
-        <div class="camera-actions"><button id="camera-start" class="primary-button">Start camera check</button><button id="skip-photo" class="quiet-button">Continue without a photo</button></div>
+        <input id="photo-upload-input" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+        <div class="camera-actions"><button id="camera-start" class="primary-button">📷 Start camera check</button><button id="upload-photo" class="secondary-button" type="button">📁 Upload symptom photo</button><button id="skip-photo" class="quiet-button">Continue without a photo →</button></div>
         <div id="camera-status" class="camera-status" aria-live="polite"></div>
         <canvas id="face-canvas" hidden></canvas>
-        <div id="photo-preview" class="photo-preview" hidden><img id="photo-image" alt="Your captured photo preview"><div class="consent-box"><label><input id="photo-consent" type="checkbox"> I agree to send this photo to Google’s Gemini API for this one-time visual check.</label><small>The app won’t save the image in your session or PDF. The observation may be included in the PDF summary.</small></div><div class="camera-actions"><button id="analyze-photo" class="primary-button" disabled>Check visible appearance</button><button id="retake-photo" class="quiet-button">Retake photo</button></div></div>
-        <div id="face-result" class="face-result" hidden><div class="result-label">LIMITED VISUAL OBSERVATION</div><p id="face-observation"></p><div class="camera-safety">A photo cannot test strength or rule out an emergency. If new weakness or speech trouble is present, call 112.</div><button id="continue-chat" class="primary-button">Continue to symptom questions</button></div>
+        <div id="photo-preview" class="photo-preview" hidden><img id="photo-image" alt="Your captured or uploaded photo preview"><div class="consent-box"><label><input id="photo-consent" type="checkbox"> I agree to send this photo to Google’s Gemini API for this one-time visual observation.</label><small>The image is not saved in your session or PDF. The observation helps guide your symptom questions.</small></div><div class="camera-actions"><button id="analyze-photo" class="primary-button" disabled>Analyze photo &amp; suggest questions</button><button id="retake-photo" class="quiet-button">Choose another photo</button></div></div>
+        <div id="face-result" class="face-result" hidden><div class="result-label">AI VISUAL OBSERVATION &amp; SUGGESTED QUESTION</div><p id="face-observation"></p><div class="camera-safety">A photo cannot diagnose a condition or rule out an emergency. If new weakness, chest pain, or trouble breathing is present, call 112.</div><button id="continue-chat" class="primary-button">Continue to symptom questions →</button></div>
       </section>
 
       <section id="interview-stage" hidden>
-        <div class="messages" id="messages" aria-live="polite"><div class="empty-state" id="empty"><div class="wave-icon">〰</div><h2>Let’s start with you</h2><p>Tap the microphone to share what’s bothering you, or type below.</p></div></div>
+        <div class="messages" id="messages" aria-live="polite"><div class="empty-state" id="empty"><div class="wave-icon">〰</div><h2>Let’s start with you</h2><p>Tap the microphone, pick a quick symptom below, or type your problem.</p></div></div>
+        <div class="quick-symptoms" id="quick-symptoms" aria-label="Quick symptom examples">
+          <button type="button" class="symptom-chip" data-symptom="I have a fever and body ache">🌡️ Fever &amp; body ache</button>
+          <button type="button" class="symptom-chip" data-symptom="I have a headache">🤕 Headache</button>
+          <button type="button" class="symptom-chip" data-symptom="I have stomach pain">🤢 Stomach pain</button>
+          <button type="button" class="symptom-chip" data-symptom="I have a cough and sore throat">😷 Cough / sore throat</button>
+          <button type="button" class="symptom-chip" data-symptom="I have a skin rash or swelling">🩹 Skin rash / swelling</button>
+        </div>
         <div class="transcript" id="transcript" hidden></div>
         <div class="compose"><textarea id="input" rows="1" placeholder="What’s been going on? Take your time…" aria-label="Your message"></textarea><button id="send" class="send" aria-label="Send message">↑</button></div>
         <div id="voice-visualizer" class="voice-visualizer" data-state="idle" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
@@ -53,5 +79,5 @@
     </section>
   </main>
   <footer>Patient Care is an informational tool, not a medical diagnosis. Always consult a qualified healthcare professional.</footer>
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body></html>

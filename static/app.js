@@ -177,6 +177,7 @@ async function startCamera() {
     $('#camera-live').hidden = false;
     $('#camera-placeholder').hidden = true;
     $('#camera-start').hidden = true;
+    $('#upload-photo').hidden = true;
     $('#photo-preview').hidden = true;
     $('#face-result').hidden = true;
   } catch {
@@ -190,13 +191,15 @@ function resetPhotoStage() {
   faceObservation = '';
   $('#camera-status').textContent = '';
   $('#camera-start').hidden = false;
+  $('#upload-photo').hidden = false;
+  $('#photo-upload-input').value = '';
   $('#camera-placeholder').hidden = false;
   $('#photo-preview').hidden = true;
   $('#face-result').hidden = true;
   $('#photo-image').removeAttribute('src');
   $('#photo-consent').checked = false;
   $('#analyze-photo').disabled = true;
-  $('#analyze-photo').textContent = 'Check visible appearance';
+  $('#analyze-photo').textContent = 'Analyze photo & suggest questions';
 }
 
 async function startConversation(observation = '') {
@@ -217,6 +220,7 @@ async function startConversation(observation = '') {
     messages.innerHTML = '';
     addMessage(data.reply, 'assistant');
     $('#download').disabled = true;
+    $('#quick-symptoms').hidden = Boolean(observation);
     speak(data.reply, data.language || language);
   } catch (error) {
     $('#camera-status').textContent = networkMessage(error, true);
@@ -243,8 +247,40 @@ $('#capture-photo').addEventListener('click', () => {
   $('#camera-status').textContent = '';
   stopCamera();
   $('#camera-start').hidden = true;
+  $('#upload-photo').hidden = true;
   $('#photo-preview').hidden = false;
   $('#face-result').hidden = true;
+});
+$('#upload-photo').addEventListener('click', () => $('#photo-upload-input').click());
+$('#photo-upload-input').addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 640 / img.width);
+      const canvas = $('#face-canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      faceImageData = canvas.toDataURL('image/jpeg', 0.78);
+      $('#photo-image').src = faceImageData;
+      $('#camera-status').textContent = '';
+      stopCamera();
+      $('#camera-start').hidden = true;
+      $('#upload-photo').hidden = true;
+      $('#photo-preview').hidden = false;
+      $('#face-result').hidden = true;
+      $('#photo-consent').checked = false;
+      $('#analyze-photo').disabled = true;
+    };
+    img.onerror = () => {
+      $('#camera-status').textContent = 'Could not read that image file. Please choose a JPEG, PNG, or WebP photo.';
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
 });
 $('#photo-consent').addEventListener('change', () => {
   $('#analyze-photo').disabled = !$('#photo-consent').checked || !faceImageData;
@@ -280,7 +316,7 @@ $('#analyze-photo').addEventListener('click', async () => {
     $('#photo-preview').hidden = true;
     $('#face-result').hidden = false;
     $('#camera-status').textContent = '';
-    button.textContent = 'Check visible appearance';
+    button.textContent = 'Analyze photo & suggest questions';
     button.disabled = true;
   }
 });
@@ -326,6 +362,7 @@ window.addEventListener('pagehide', stopCamera);
 async function send(text = input.value) {
   const message = text.trim();
   if (!message || !sessionId || sending) return;
+  $('#quick-symptoms').hidden = true;
   const language = currentLanguage(message);
   input.value = '';
   input.style.height = 'auto';
@@ -367,6 +404,9 @@ async function send(text = input.value) {
 }
 
 $('#send').addEventListener('click', () => send());
+document.querySelectorAll('.symptom-chip').forEach((chip) => {
+  chip.addEventListener('click', () => send(chip.dataset.symptom || chip.textContent));
+});
 input.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
