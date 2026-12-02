@@ -3,29 +3,35 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f8f7fb"><title>Patient Care — Symptom Assistant</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5">
+  <link rel="stylesheet" href="/static/styles.css?v=6">
 </head>
 <body>
-  <header class="topbar"><a class="brand" href="/"><span class="brandmark">✚</span><span>Patient Care</span></a><span class="privacy"><i></i> AI Health Check-In</span></header>
+  <header class="topbar">
+    <a class="brand" href="/"><span class="brandmark">✚</span><span>Patient Care</span></a>
+    <div class="header-actions">
+      <span class="privacy"><i></i> AI Health Check-In</span>
+      <button id="header-download" class="header-pdf-btn" type="button" disabled title="Share a symptom to download your PDF summary">⇩ Download PDF</button>
+    </div>
+  </header>
   <main class="layout">
     <section class="welcome">
       <div class="hero-top">
         <div class="hero-copy">
-          <div class="eyebrow">A CALMER WAY TO CHECK IN</div>
+          <div class="eyebrow">AI SYMPTOM ASSISTANT</div>
           <h1>Your health,<br>one step at a <em>time.</em></h1>
-          <p>Upload a symptom photo or use your camera, tell Patient Care what you feel in your own language, and download a clear PDF summary for your doctor.</p>
+          <p>Check symptoms in minutes by photo, voice, or chat — then download a PDF for your doctor.</p>
         </div>
         <div class="hero-3d-wrap">
           <img src="/static/hero-3d.jpg" alt="3D Patient Care medical assistant illustration" class="hero-3d-img">
         </div>
       </div>
       <div class="quick-guide" aria-label="How to use Patient Care">
-        <div class="guide-pill"><span>1</span> Upload or take a photo (optional)</div>
-        <div class="guide-pill"><span>2</span> Speak, type, or tap a symptom</div>
-        <div class="guide-pill"><span>3</span> Download PDF summary</div>
+        <div class="guide-pill"><span>1</span> Photo (optional)</div>
+        <div class="guide-pill"><span>2</span> Voice or chat</div>
+        <div class="guide-pill"><span>3</span> PDF summary</div>
       </div>
-      <div class="notice"><span>ⓘ</span><p><b>For information, not diagnosis.</b><br>A photo check cannot measure muscle strength or replace a doctor’s exam.</p></div>
-      <div class="emergency-note"><b>Sudden face or arm weakness, facial drooping, chest pain, or trouble breathing?</b><br>Call <strong>112</strong> in India now. Don’t wait for a photo check.</div>
+      <div class="notice"><span>ⓘ</span><p><b>Guidance only, not a diagnosis.</b> Always consult a qualified doctor.</p></div>
+      <div class="emergency-note"><b>Emergency? Call 112</b> (sudden drooping, chest pain, or trouble breathing).</div>
       <section class="preferences-panel" aria-label="Conversation settings"><div class="preferences-title"><span class="preferences-icon">⚙</span><div><b>Conversation settings</b><small>Choose how Patient Care speaks</small></div></div>
       <div class="voice-settings">
         <label class="setting language-setting"><span class="setting-title">◉ &nbsp;Language</span><select id="language" aria-label="Conversation language">
@@ -45,9 +51,9 @@
       </div>
 
       <section id="face-stage" class="face-stage">
-        <div class="stage-kicker">STEP 1 OF 3 · OPTIONAL PHOTO CHECK</div><h2>Share a symptom or face photo</h2>
-        <p class="stage-intro">Take a camera photo or upload an image from your phone/computer (such as a skin rash, swelling, redness, or your face). Patient Care will describe what’s visible and ask helpful follow-up questions.</p>
-        <div class="camera-safety"><b>Please don’t wait for a photo check if symptoms are sudden or severe.</b> New facial drooping, arm weakness, chest pain, or trouble breathing is an emergency — call 112 in India now.</div>
+        <div class="stage-kicker">STEP 1 OF 3 · OPTIONAL PHOTO</div><h2>Share a symptom or face photo</h2>
+        <p class="stage-intro">Snap or upload a photo (rash, swelling, redness, or face), or skip straight to chat.</p>
+        <div class="camera-safety"><b>Sudden or severe symptoms?</b> Call 112 in India immediately — don’t wait for a photo check.</div>
         <div class="camera-workspace">
           <div id="camera-placeholder" class="camera-placeholder"><div class="camera-glyph">◎</div><b>Camera preview or uploaded photo</b><span>Use your camera or upload an image of your symptom in good light.</span></div>
           <div id="camera-live" class="camera-live" hidden><video id="camera-video" autoplay playsinline muted></video><button id="capture-photo" class="primary-button">Capture photo</button></div>
@@ -71,13 +77,18 @@
         </div>
         <div class="transcript" id="transcript" hidden></div>
         <div class="compose"><textarea id="input" rows="1" placeholder="What’s been going on? Take your time…" aria-label="Your message"></textarea><button id="send" class="send" aria-label="Send message">↑</button></div>
-        <div id="voice-visualizer" class="voice-visualizer" data-state="idle" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
-        <div id="voice-status" class="voice-status" aria-live="polite">Tap the microphone to start voice mode</div>
+        <div class="ai-voice-hub">
+          <div id="voice-visualizer" class="voice-visualizer" data-state="idle">
+            <img id="ai-robot-img" class="ai-robot-3d" src="/static/ai-robot-3d.jpg" alt="3D AI Assistant">
+            <div class="voice-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+          </div>
+          <div id="voice-status" class="voice-status" aria-live="polite">Tap the microphone to start voice mode</div>
+        </div>
         <div class="controls"><button id="mic" class="mic"><span class="mic-symbol">🎙</span><span id="mic-label">Start voice mode</span></button><button id="stop-conversation" class="stop-conversation" type="button">■ Stop conversation</button><span class="hint">Choose your language above before speaking</span></div>
         <div class="card-foot"><span>AI guidance can be inaccurate.</span><button id="download" disabled>⇩ &nbsp;Download summary</button></div>
       </section>
     </section>
   </main>
   <footer>Patient Care is an informational tool, not a medical diagnosis. Always consult a qualified healthcare professional.</footer>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body></html>

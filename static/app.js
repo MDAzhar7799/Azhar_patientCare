@@ -140,6 +140,11 @@ function startVoiceListening() {
   }
 }
 
+function setDownloadEnabled(enabled) {
+  $('#download').disabled = !enabled;
+  const headerBtn = $('#header-download');
+  if (headerBtn) headerBtn.disabled = !enabled;
+}
 function setBusy(busy) {
   sending = busy;
   $('#send').disabled = busy;
@@ -219,7 +224,7 @@ async function startConversation(observation = '') {
     setFlowStep('symptoms');
     messages.innerHTML = '';
     addMessage(data.reply, 'assistant');
-    $('#download').disabled = true;
+    setDownloadEnabled(false);
     $('#quick-symptoms').hidden = Boolean(observation);
     speak(data.reply, data.language || language);
   } catch (error) {
@@ -326,6 +331,7 @@ $('#reset').addEventListener('click', () => {
   window.speechSynthesis?.cancel();
   sessionId = null;
   sessionState = null;
+  setDownloadEnabled(false);
   messages.innerHTML = '<div class="empty-state" id="empty"><div class="wave-icon">〰</div><h2>Let’s start with you</h2><p>Tap the microphone to share what’s bothering you, or type below.</p></div>';
   interviewStage.hidden = true;
   faceStage.hidden = false;
@@ -348,7 +354,7 @@ $('#stop-conversation').addEventListener('click', async () => {
     if (!response.ok) throw new Error(data.detail || 'The conversation could not be stopped.');
     if (data.state) sessionState = data.state;
     addMessage(data.reply, 'assistant');
-    $('#download').disabled = false;
+    setDownloadEnabled(true);
     setFlowStep('report');
     setVoiceState('idle', 'Conversation stopped');
   } catch (error) {
@@ -387,7 +393,7 @@ async function send(text = input.value) {
     if (!response.ok) throw new Error(data.detail || 'I couldn’t send that. Please try again.');
     if (data.state) sessionState = data.state;
     addMessage(data.reply, 'assistant');
-    $('#download').disabled = false;
+    setDownloadEnabled(true);
     const replyLanguage = data.language || language;
     speak(data.reply, replyLanguage);
     if (data.assessment_complete) { setFlowStep('report'); }
@@ -438,10 +444,12 @@ languageSelect.addEventListener('change', () => {
   if ('speechSynthesis' in window) chooseVoice(languageSelect.value);
 });
 
-$('#download').addEventListener('click', async () => {
+async function downloadSummaryReport() {
   if (!sessionId) return;
   const button = $('#download');
+  const headerBtn = $('#header-download');
   button.disabled = true;
+  if (headerBtn) headerBtn.disabled = true;
   try {
     const response = await fetch('/api/report', {
       method: 'POST',
@@ -462,8 +470,11 @@ $('#download').addEventListener('click', async () => {
     addMessage(networkMessage(error), 'assistant');
   } finally {
     button.disabled = false;
+    if (headerBtn) headerBtn.disabled = false;
   }
-});
+}
+$('#download').addEventListener('click', downloadSummaryReport);
+$('#header-download')?.addEventListener('click', downloadSummaryReport);
 
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 if (SpeechRecognition) {
