@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+import certifi
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
@@ -21,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from fpdf import FPDF
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 
 load_dotenv()
 logger = logging.getLogger("patient-care")
@@ -39,7 +41,7 @@ def get_db():
     if not uri:
         return None
     if _MONGO_CLIENT is None:
-        _MONGO_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        _MONGO_CLIENT = MongoClient(uri, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000)
     db_name = os.getenv("MONGODB_DB", "patient_care").strip() or "patient_care"
     return _MONGO_CLIENT[db_name]
 
@@ -190,19 +192,25 @@ def register_user(body: RegisterBody, response: Response):
     email = body.email.strip().lower()
     if "@" not in email or "." not in email.split("@")[-1]:
         raise HTTPException(400, "Please enter a valid email address.")
-    if db.users.find_one({"email": email}):
-        raise HTTPException(409, "An account with this email already exists. Please sign in.")
-    uid = str(uuid.uuid4())
-    user_doc = {
-        "_id": uid,
-        "name": body.name.strip(),
-        "email": email,
-        "phone": body.phone.strip(),
-        "age": body.age.strip(),
-        "password_hash": hash_password(body.password),
-        "created_at": datetime.utcnow().isoformat() + "Z",
-    }
-    db.users.insert_one(user_doc)
+    try:
+        if db.users.find_one({"email": email}):
+            raise HTTPException(409, "An account with this email already exists. Please sign in.")
+        uid = str(uuid.uuid4())
+        user_doc = {
+            "_id": uid,
+            "name": body.name.strip(),
+            "email": email,
+            "phone": body.phone.strip(),
+            "age": body.age.strip(),
+            "password_hash": hash_password(body.password),
+            "created_at": datetime.utcnow().isoformat() + "Z",
+        }
+        db.users.insert_one(user_doc)
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        logger.warning("MongoDB register failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Could not connect to MongoDB Atlas. Make sure Network Access allows 0.0.0.0/0 in MongoDB Atlas.")
     token = create_token(uid, email, user_doc["name"])
     response.set_cookie("pc_session", token, httponly=True, samesite="lax", max_age=60 * 60 * 24 * 7)
     return {"user": {"id": uid, "name": user_doc["name"], "email": email, "age": user_doc["age"]}, "token": token}
@@ -214,7 +222,11 @@ def login_user(body: LoginBody, response: Response):
     if db is None:
         raise HTTPException(503, "MongoDB is not configured yet. Add MONGODB_URI to environment variables.")
     email = body.email.strip().lower()
-    user_doc = db.users.find_one({"email": email})
+    try:
+        user_doc = db.users.find_one({"email": email})
+    except PyMongoError as exc:
+        logger.warning("MongoDB login failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Could not connect to MongoDB Atlas. Make sure Network Access allows 0.0.0.0/0 in MongoDB Atlas.")
     if not user_doc or not verify_password(body.password, user_doc.get("password_hash", "")):
         raise HTTPException(401, "Invalid email or password.")
     uid = str(user_doc["_id"])
