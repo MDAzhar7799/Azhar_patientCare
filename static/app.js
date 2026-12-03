@@ -4,7 +4,8 @@ const input = $('#input');
 const languageSelect = $('#language');
 const voiceModeSelect = $('#voice-mode');
 const faceStage = $('#face-stage');
-const authStage = $('#auth-stage');
+const loginScreen = $('#login-screen');
+const dashboardApp = $('#dashboard-app');
 const interviewStage = $('#interview-stage');
 const cameraVideo = $('#camera-video');
 const supportedLanguages = new Set(['en-IN', 'hi-IN', 'ta-IN', 'te-IN', 'bn-IN', 'mr-IN', 'kn-IN', 'ml-IN', 'gu-IN', 'pa-IN', 'ur-IN']);
@@ -395,14 +396,16 @@ function setAuthenticatedUser(user, token = '') {
   if (currentUser) {
     if (badge) { badge.textContent = `👤 ${currentUser.name || currentUser.email}`; badge.hidden = false; }
     if (logoutBtn) logoutBtn.hidden = false;
-    authStage.hidden = true;
-    if (interviewStage.hidden) faceStage.hidden = false;
+    if (loginScreen) loginScreen.hidden = true;
+    if (dashboardApp) dashboardApp.hidden = false;
+    faceStage.hidden = false;
+    interviewStage.hidden = true;
+    window.scrollTo(0, 0);
   } else {
     if (badge) { badge.textContent = ''; badge.hidden = true; }
     if (logoutBtn) logoutBtn.hidden = true;
-    faceStage.hidden = true;
-    interviewStage.hidden = true;
-    authStage.hidden = false;
+    if (dashboardApp) dashboardApp.hidden = true;
+    if (loginScreen) loginScreen.hidden = false;
   }
 }
 
