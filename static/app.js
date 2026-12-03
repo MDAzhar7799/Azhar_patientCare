@@ -4,11 +4,14 @@ const input = $('#input');
 const languageSelect = $('#language');
 const voiceModeSelect = $('#voice-mode');
 const faceStage = $('#face-stage');
+const authStage = $('#auth-stage');
 const interviewStage = $('#interview-stage');
 const cameraVideo = $('#camera-video');
 const supportedLanguages = new Set(['en-IN', 'hi-IN', 'ta-IN', 'te-IN', 'bn-IN', 'mr-IN', 'kn-IN', 'ml-IN', 'gu-IN', 'pa-IN', 'ur-IN']);
 let sessionId = null;
 let sessionState = null;
+let currentUser = null;
+let authToken = localStorage.getItem('patient-care-token') || '';
 let recognition = null;
 let listening = false;
 let sending = false;
@@ -381,6 +384,116 @@ $('#analyze-photo').addEventListener('click', async () => {
     button.disabled = true;
   }
 });
+function setAuthenticatedUser(user, token = '') {
+  currentUser = user || null;
+  if (token) {
+    authToken = token;
+    localStorage.setItem('patient-care-token', token);
+  }
+  const badge = $('#user-badge');
+  const logoutBtn = $('#logout-btn');
+  if (currentUser) {
+    if (badge) { badge.textContent = `👤 ${currentUser.name || currentUser.email}`; badge.hidden = false; }
+    if (logoutBtn) logoutBtn.hidden = false;
+    authStage.hidden = true;
+    if (interviewStage.hidden) faceStage.hidden = false;
+  } else {
+    if (badge) { badge.textContent = ''; badge.hidden = true; }
+    if (logoutBtn) logoutBtn.hidden = true;
+    faceStage.hidden = true;
+    interviewStage.hidden = true;
+    authStage.hidden = false;
+  }
+}
+
+$('#tab-login')?.addEventListener('click', () => {
+  $('#tab-login').classList.add('active');
+  $('#tab-register').classList.remove('active');
+  $('#login-form').hidden = false;
+  $('#register-form').hidden = true;
+  $('#auth-status').textContent = '';
+});
+$('#tab-register')?.addEventListener('click', () => {
+  $('#tab-register').classList.add('active');
+  $('#tab-login').classList.remove('active');
+  $('#register-form').hidden = false;
+  $('#login-form').hidden = true;
+  $('#auth-status').textContent = '';
+});
+
+$('#login-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const btn = $('#login-submit');
+  const status = $('#auth-status');
+  status.textContent = '';
+  btn.disabled = true;
+  try {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: $('#login-email').value.trim(), password: $('#login-password').value }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Sign in failed.');
+    setAuthenticatedUser(data.user, data.token || '');
+  } catch (error) {
+    status.textContent = networkMessage(error);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#register-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const btn = $('#register-submit');
+  const status = $('#auth-status');
+  status.textContent = '';
+  btn.disabled = true;
+  try {
+    const response = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: $('#reg-name').value.trim(),
+        email: $('#reg-email').value.trim(),
+        phone: $('#reg-phone').value.trim(),
+        age: $('#reg-age').value.trim(),
+        password: $('#reg-password').value,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Could not create account.');
+    setAuthenticatedUser(data.user, data.token || '');
+  } catch (error) {
+    status.textContent = networkMessage(error);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#logout-btn')?.addEventListener('click', async () => {
+  await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  authToken = '';
+  localStorage.removeItem('patient-care-token');
+  sessionId = null;
+  sessionState = null;
+  setDownloadEnabled(false);
+  stopCamera();
+  setAuthenticatedUser(null);
+});
+
+(async () => {
+  try {
+    const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+    const res = await fetch('/api/auth/me', { headers });
+    const data = await res.json();
+    if (data.user) setAuthenticatedUser(data.user);
+    else setAuthenticatedUser(null);
+  } catch {
+    setAuthenticatedUser(null);
+  }
+})();
+
 $('#reset').addEventListener('click', () => {
   if (listening) recognition?.stop();
   voiceModeActive = false;

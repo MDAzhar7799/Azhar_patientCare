@@ -3,12 +3,14 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f8f7fb"><title>Patient Care — Symptom Assistant</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="/"><span class="brandmark">✚</span><span>Patient Care</span></a>
     <div class="header-actions">
+      <span id="user-badge" class="user-badge" hidden></span>
+      <button id="logout-btn" class="header-logout-btn" type="button" hidden>Logout</button>
       <span class="privacy"><i></i> AI Health Check-In</span>
       <button id="header-download" class="header-pdf-btn" type="button" disabled title="Share a symptom to download your PDF summary">⇩ Download PDF</button>
     </div>
@@ -50,7 +52,33 @@
         <div class="step" data-step="report"><span>3</span><b>PDF summary</b></div>
       </div>
 
-      <section id="face-stage" class="face-stage">
+      <section id="auth-stage" class="auth-stage">
+        <div class="stage-kicker">PATIENT ACCOUNT · SECURED WITH MONGODB</div>
+        <h2>Sign in to Patient Care</h2>
+        <p class="stage-intro">Save your check-in profile and medical summaries securely.</p>
+        <div class="auth-tabs" role="tablist">
+          <button id="tab-login" class="auth-tab active" type="button">Sign In</button>
+          <button id="tab-register" class="auth-tab" type="button">Create Account</button>
+        </div>
+        <form id="login-form" class="auth-form">
+          <label><span>Email address</span><input id="login-email" type="email" required placeholder="you@example.com" autocomplete="email"></label>
+          <label><span>Password</span><input id="login-password" type="password" required placeholder="Enter your password" autocomplete="current-password"></label>
+          <button id="login-submit" class="primary-button" type="submit">Sign In &amp; Continue →</button>
+        </form>
+        <form id="register-form" class="auth-form" hidden>
+          <label><span>Full name</span><input id="reg-name" type="text" required minlength="2" placeholder="Md Azhar" autocomplete="name"></label>
+          <label><span>Email address</span><input id="reg-email" type="email" required placeholder="you@example.com" autocomplete="email"></label>
+          <div class="auth-row">
+            <label><span>Phone (optional)</span><input id="reg-phone" type="tel" placeholder="+91 98765 43210" autocomplete="tel"></label>
+            <label><span>Age (optional)</span><input id="reg-age" type="text" placeholder="e.g. 24"></label>
+          </div>
+          <label><span>Password (min 6 characters)</span><input id="reg-password" type="password" required minlength="6" placeholder="Create a password" autocomplete="new-password"></label>
+          <button id="register-submit" class="primary-button" type="submit">Create Account &amp; Continue →</button>
+        </form>
+        <div id="auth-status" class="auth-status" aria-live="polite"></div>
+      </section>
+
+      <section id="face-stage" class="face-stage" hidden>
         <div class="stage-kicker">STEP 1 OF 3 · OPTIONAL PHOTO</div><h2>Share a symptom or face photo</h2>
         <p class="stage-intro">Snap or upload a photo (rash, swelling, redness, or face), or skip straight to chat.</p>
         <div class="camera-safety"><b>Sudden or severe symptoms?</b> Call 112 in India immediately — don’t wait for a photo check.</div>
@@ -90,5 +118,5 @@
     </section>
   </main>
   <footer>Patient Care is an informational tool, not a medical diagnosis. Always consult a qualified healthcare professional.</footer>
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body></html>

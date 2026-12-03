@@ -1,21 +1,26 @@
 import asyncio
 import base64
 import binascii
+import hashlib
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import secrets
+import time
 import uuid
 from datetime import datetime
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fpdf import FPDF
 from pydantic import BaseModel, Field
+from pymongo import MongoClient
 
 load_dotenv()
 logger = logging.getLogger("patient-care")
@@ -25,6 +30,73 @@ SESSIONS: dict[str, dict[str, Any]] = {}
 _RAW_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 MODEL = "gemini-3.5-flash-lite" if _RAW_MODEL in {"gemini-2.5-flash", "gemini-3.8-flash"} else _RAW_MODEL
 FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite")
+_MONGO_CLIENT: MongoClient | None = None
+
+
+def get_db():
+    global _MONGO_CLIENT
+    uri = os.getenv("MONGODB_URI", "").strip()
+    if not uri:
+        return None
+    if _MONGO_CLIENT is None:
+        _MONGO_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=5000)
+    db_name = os.getenv("MONGODB_DB", "patient_care").strip() or "patient_care"
+    return _MONGO_CLIENT[db_name]
+
+
+def _auth_secret() -> bytes:
+    secret = os.getenv("AUTH_SECRET", "").strip() or os.getenv("GEMINI_API_KEY", "").strip() or "patient-care-dev-secret"
+    return secret.encode("utf-8")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def create_token(user_id: str, email: str, name: str) -> str:
+    payload = {"uid": user_id, "email": email, "name": name, "exp": int(time.time()) + 60 * 60 * 24 * 7}
+    raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(_auth_secret(), raw.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{raw}.{sig}"
+
+
+def verify_token(token: str) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    try:
+        raw, sig = token.rsplit(".", 1)
+        expected = hmac.new(_auth_secret(), raw.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        padded = raw + "=" * (-len(raw) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def current_user(request: Request) -> dict[str, Any] | None:
+    token = request.cookies.get("pc_session", "")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    return verify_token(token)
 PROFILE_FIELDS = ("age", "symptoms", "duration", "severity", "history", "medications", "allergies")
 LANGUAGE_NAMES = {
     "en-IN": "English", "hi-IN": "Hindi (Devanagari script)", "ta-IN": "Tamil (Tamil script)",
@@ -95,6 +167,82 @@ class ReportBody(BaseModel):
 class StopBody(BaseModel):
     session_id: str = Field(min_length=1)
     state: dict[str, Any] | None = None
+
+
+class RegisterBody(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=4, max_length=180)
+    password: str = Field(min_length=6, max_length=128)
+    phone: str = Field(default="", max_length=30)
+    age: str = Field(default="", max_length=20)
+
+
+class LoginBody(BaseModel):
+    email: str = Field(min_length=4, max_length=180)
+    password: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/api/auth/register")
+def register_user(body: RegisterBody, response: Response):
+    db = get_db()
+    if db is None:
+        raise HTTPException(503, "MongoDB is not configured yet. Add MONGODB_URI to environment variables.")
+    email = body.email.strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(400, "Please enter a valid email address.")
+    if db.users.find_one({"email": email}):
+        raise HTTPException(409, "An account with this email already exists. Please sign in.")
+    uid = str(uuid.uuid4())
+    user_doc = {
+        "_id": uid,
+        "name": body.name.strip(),
+        "email": email,
+        "phone": body.phone.strip(),
+        "age": body.age.strip(),
+        "password_hash": hash_password(body.password),
+        "created_at": datetime.utcnow().isoformat() + "Z",
+    }
+    db.users.insert_one(user_doc)
+    token = create_token(uid, email, user_doc["name"])
+    response.set_cookie("pc_session", token, httponly=True, samesite="lax", max_age=60 * 60 * 24 * 7)
+    return {"user": {"id": uid, "name": user_doc["name"], "email": email, "age": user_doc["age"]}, "token": token}
+
+
+@app.post("/api/auth/login")
+def login_user(body: LoginBody, response: Response):
+    db = get_db()
+    if db is None:
+        raise HTTPException(503, "MongoDB is not configured yet. Add MONGODB_URI to environment variables.")
+    email = body.email.strip().lower()
+    user_doc = db.users.find_one({"email": email})
+    if not user_doc or not verify_password(body.password, user_doc.get("password_hash", "")):
+        raise HTTPException(401, "Invalid email or password.")
+    uid = str(user_doc["_id"])
+    token = create_token(uid, email, user_doc.get("name", ""))
+    response.set_cookie("pc_session", token, httponly=True, samesite="lax", max_age=60 * 60 * 24 * 7)
+    return {"user": {"id": uid, "name": user_doc.get("name", ""), "email": email, "age": user_doc.get("age", "")}, "token": token}
+
+
+@app.post("/api/auth/logout")
+def logout_user(response: Response):
+    response.delete_cookie("pc_session")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def get_me(request: Request):
+    user = current_user(request)
+    db = get_db()
+    if not user:
+        return {"user": None, "db_configured": db is not None}
+    recent = []
+    if db is not None:
+        try:
+            cursor = db.checkins.find({"user_id": user["uid"]}, {"_id": 0, "session_id": 1, "profile": 1, "recommendation": 1, "updated_at": 1}).sort("updated_at", -1).limit(5)
+            recent = list(cursor)
+        except Exception:
+            recent = []
+    return {"user": {"id": user["uid"], "name": user["name"], "email": user["email"]}, "db_configured": db is not None, "recent_checkins": recent}
 
 
 def get_or_restore_session(session_id: str, state: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -458,8 +606,36 @@ def basic_reply(session: dict[str, Any], message: str, first_message: bool) -> d
     }
 
 
+def save_checkin_to_db(request: Request, session_id: str, session: dict[str, Any]) -> None:
+    user = current_user(request)
+    db = get_db()
+    if not user or db is None:
+        return
+    try:
+        db.checkins.update_one(
+            {"session_id": session_id, "user_id": user["uid"]},
+            {
+                "$set": {
+                    "session_id": session_id,
+                    "user_id": user["uid"],
+                    "email": user["email"],
+                    "name": user["name"],
+                    "language": session.get("language", "en-IN"),
+                    "profile": session.get("profile", {}),
+                    "assessment": session.get("assessment", ""),
+                    "management": session.get("management", ""),
+                    "recommendation": session.get("recommendation", ""),
+                    "updated_at": datetime.utcnow().isoformat() + "Z",
+                }
+            },
+            upsert=True,
+        )
+    except Exception as exc:
+        logger.warning("Could not save check-in to MongoDB (%s)", type(exc).__name__)
+
+
 @app.post("/api/turn")
-async def turn(body: TurnBody):
+async def turn(body: TurnBody, request: Request):
     session = get_or_restore_session(body.session_id, body.state)
     if not session:
         raise HTTPException(404, "This conversation has expired. Please start a new one.")
@@ -525,6 +701,7 @@ async def turn(body: TurnBody):
         session["assessment"] = str(result.get("assessment") or result["reply"])
         session["management"] = str(result.get("management") or "Discuss appropriate care and next steps with a qualified healthcare professional.")
         session["recommendation"] = str(result.get("recommendation") or "Refer to the care recommendation in the conversation.")
+        save_checkin_to_db(request, body.session_id, session)
     session["history"].append({"role": "assistant", "text": result["reply"]})
     return {
         "reply": result["reply"], "profile": session["profile"],
@@ -536,7 +713,7 @@ async def turn(body: TurnBody):
 
 
 @app.post("/api/stop")
-def stop_conversation(body: StopBody):
+def stop_conversation(body: StopBody, request: Request):
     session = get_or_restore_session(body.session_id, body.state)
     if not session:
         raise HTTPException(404, "This conversation has expired. Please start a new one.")
@@ -558,6 +735,7 @@ def stop_conversation(body: StopBody):
     session["assessment"] = str(session["assessment"] or localized)
     session["management"] = str(session["management"] or default_mgmt)
     session["recommendation"] = str(session["recommendation"] or default_rec)
+    save_checkin_to_db(request, body.session_id, session)
     session["history"].append({"role": "assistant", "text": localized})
     return {"reply": localized, "assessment_complete": True, "profile": session["profile"], "language": session["language"], "state": session}
 

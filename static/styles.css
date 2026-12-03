@@ -124,3 +124,20 @@ body{background:radial-gradient(circle at 10% 10%,#efe9fb 0%,transparent 42%),ra
 .otc-links{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
 .otc-links a{font-size:10px;font-weight:600;color:#6040a1;background:#f2ecfb;border:1px solid #ded2f2;padding:4px 8px;border-radius:8px;text-decoration:none}
 .otc-links a:hover{background:#e5daf8}
+/* Login & Signup UI + Header User Badge */
+.user-badge{font-size:11px;font-weight:600;color:#4a3b63;background:#f3eefb;border:1px solid #dfd5ef;padding:6px 11px;border-radius:999px}
+.header-logout-btn{border:1px solid #e1c7d0;border-radius:10px;background:#fff5f7;color:#a23e55;font:600 11px 'DM Sans',sans-serif;padding:7px 12px;cursor:pointer;transition:background .15s}
+.header-logout-btn:hover{background:#fcebed}
+.auth-stage{padding:20px 26px 26px;flex:1;display:flex;flex-direction:column;justify-content:center}
+.auth-stage h2{font:700 24px/1.2 Manrope,sans-serif;letter-spacing:-.5px;margin:7px 0}
+.auth-tabs{display:inline-flex;gap:6px;padding:4px;background:#f3eefb;border-radius:12px;margin:4px 0 14px;align-self:flex-start}
+.auth-tab{border:0;background:transparent;color:#66587d;font:600 12px 'DM Sans',sans-serif;padding:8px 16px;border-radius:9px;cursor:pointer;transition:background .15s,color .15s}
+.auth-tab.active{background:#fff;color:#5a3d9c;box-shadow:0 3px 10px rgba(114,80,184,.12)}
+.auth-form{display:flex;flex-direction:column;gap:11px;max-width:440px}
+.auth-form label{display:flex;flex-direction:column;gap:5px}
+.auth-form label span{font-size:11px;font-weight:600;color:#4f4166}
+.auth-form input{border:1px solid #dcd3ea;border-radius:11px;padding:10px 12px;font:13px 'DM Sans',sans-serif;color:var(--ink);background:#fcfbfe;outline:none;transition:border-color .15s,box-shadow .15s}
+.auth-form input:focus{border-color:#8b68d6;box-shadow:0 0 0 3px rgba(114,80,184,.14);background:#fff}
+.auth-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.auth-status{min-height:18px;margin-top:10px;font-size:12px;font-weight:500;color:#b23b4e}
+@media(max-width:520px){.auth-stage{padding:14px 16px 20px}.auth-row{grid-template-columns:1fr}}
