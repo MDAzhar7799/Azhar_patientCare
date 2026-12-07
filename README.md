@@ -82,7 +82,7 @@ With the virtual environment activated, run this on Windows, macOS, or Linux:
 python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Then open <http://127.0.0.1:8000> in your browser. Leave the terminal running while you use Patient Care. Stop the server with `Ctrl+C`.
+Then open https://azharpatientcare.vercel.app/ in your browser. Leave the terminal running while you use Patient Care. Stop the server with `Ctrl+C`.
 
 ## Using voice and language settings
 
