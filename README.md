@@ -1,5 +1,5 @@
 # Patient Care — Voice-Based Symptom Assistant
-
+live project: https://azharpatientcare.vercel.app/
 Patient Care is a small, three-step patient check-in app with a single-screen desktop layout. It uses an optional browser camera photo, a voice or text symptom interview, FastAPI, the Gemini API, browser speech synthesis, and ReportLab to create a downloadable PDF summary.
 
 ## What it does
@@ -82,7 +82,7 @@ With the virtual environment activated, run this on Windows, macOS, or Linux:
 python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Then open https://azharpatientcare.vercel.app/ in your browser. Leave the terminal running while you use Patient Care. Stop the server with `Ctrl+C`.
+This is live deploy project directly open copy link and paste in your browser https://azharpatientcare.vercel.app/ Leave the terminal running while you use Patient Care. Stop the server with `Ctrl+C`.
 
 ## Using voice and language settings
 
